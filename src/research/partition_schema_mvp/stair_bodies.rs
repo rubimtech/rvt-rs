@@ -551,7 +551,11 @@ pub(super) fn attach_spiral_run_bodies(
             continue;
         };
         let kind = &run.run_type;
-        if !(kind.treads && !kind.risers && !kind.monolithic && kind.tread_thickness_feet > 0.0) {
+        if !kind.treads
+            || kind.risers
+            || kind.monolithic
+            || kind.tread_thickness_feet.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        {
             continue;
         }
         // The way round the run climbs: towards smaller angles when the

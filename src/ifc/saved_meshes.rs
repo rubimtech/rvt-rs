@@ -232,7 +232,7 @@ fn is_replaceable_box(ifc_type: &str, properties: &[Property]) -> bool {
                 | INSTANCE_TURNED_BODY_SOURCE
                 | INSTANCE_ORIENTED_BODY_SOURCE
         )
-    ) && !(profile_resolved && !roof)
+    ) && (!profile_resolved || roof)
 }
 
 /// Say on each box body that no pass offered a saved mesh why none did
@@ -378,7 +378,7 @@ fn part_material_runs(
             .and_then(|index| materials.get(index)?.transparency)
             .is_some_and(|t| t.is_finite() && ((1.0 - t.clamp(0.0, 1.0)) as f32) < 1.0)
     };
-    if !(runs.iter().any(clear) && !runs.iter().all(clear)) {
+    if !runs.iter().any(clear) || runs.iter().all(clear) {
         return None;
     }
     Some(

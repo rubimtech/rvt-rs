@@ -3451,8 +3451,8 @@ impl StepWriter<'_> {
                     model.global_ids.revit_version,
                 );
                 let predefined = predefined_type.as_deref().filter(|token| {
-                    !predefined_left_out
-                        && !(token.eq_ignore_ascii_case("USERDEFINED") && object_type_quoted == "$")
+                    !(predefined_left_out
+                        || token.eq_ignore_ascii_case("USERDEFINED") && object_type_quoted == "$")
                 });
                 // RE-93, RE-94: a window's or door's OverallHeight and
                 // OverallWidth are its opening's, which Revit's export writes

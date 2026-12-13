@@ -558,12 +558,12 @@ fn solve_sketch_plan_profiles(
             .iter()
             .filter(|(id, bbox)| {
                 let point = [bbox[0], bbox[1], bbox[2]];
-                !(is_point(bbox)
-                    && !lines.contains_key(id)
-                    && !arcs.contains_key(id)
-                    && ends
+                !is_point(bbox)
+                    || lines.contains_key(id)
+                    || arcs.contains_key(id)
+                    || !ends
                         .iter()
-                        .any(|end| (0..3).all(|axis| (end[axis] - point[axis]).abs() <= eps)))
+                        .any(|end| (0..3).all(|axis| (end[axis] - point[axis]).abs() <= eps))
             })
             .map(|(id, bbox)| {
                 let inside = |p: [f64; 3]| {
@@ -1032,7 +1032,7 @@ fn read_slab_step(fields: &crate::graph_value::Fv) -> Option<SlabShape> {
     let flat = points
         .iter()
         .all(|p| (a * p[0] + b * p[1] + c - p[2]).abs() <= SLAB_PLANE_TOLERANCE_FEET);
-    if !flat || !(a.is_finite() && b.is_finite() && c.is_finite()) {
+    if !(flat && a.is_finite() && b.is_finite() && c.is_finite()) {
         return Some(SlabShape::Unread("corners_not_in_one_plane"));
     }
     Some(SlabShape::Plane {

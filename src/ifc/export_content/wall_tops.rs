@@ -630,9 +630,10 @@ fn build_wall(entity: &IfcEntity) -> Option<Wall> {
     else {
         return None;
     };
-    if !matches!(ifc_type.as_str(), "IFCWALL" | "IFCWALLSTANDARDCASE")
-        || !(body.height_feet.is_finite() && body.height_feet > 0.0)
-        || !location.iter().all(|v| v.is_finite())
+    if !(matches!(ifc_type.as_str(), "IFCWALL" | "IFCWALLSTANDARDCASE")
+        && body.height_feet.is_finite()
+        && body.height_feet > 0.0
+        && location.iter().all(|v| v.is_finite()))
     {
         return None;
     }
@@ -727,8 +728,9 @@ fn build_cutter(
             (None, false) | (Some(SolidShape::FacetedBrep { .. }), true) => {}
             _ => return None,
         }
-        if !(body.height_feet.is_finite() && body.height_feet > 0.0)
-            || !location.iter().all(|v| v.is_finite())
+        if !(body.height_feet.is_finite()
+            && body.height_feet > 0.0
+            && location.iter().all(|v| v.is_finite()))
         {
             return None;
         }

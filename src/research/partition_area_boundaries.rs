@@ -241,7 +241,7 @@ fn resolve_joins(axis: &mut Vec<AxisLine>, joined: &BTreeMap<u32, BTreeSet<u32>>
                 continue;
             }
             let distance = (other.fixed - end) * outward;
-            if distance < -NODE_TOLERANCE_FEET || distance > MAX_CARRY_FEET {
+            if !(-NODE_TOLERANCE_FEET..=MAX_CARRY_FEET).contains(&distance) {
                 continue;
             }
             match farthest {
