@@ -107,6 +107,8 @@ mod level_parameters;
 mod level_shared_elevation;
 #[path = "../mep_connections.rs"]
 mod mep_connections;
+#[path = "../mep_spaces.rs"]
+mod mep_spaces;
 #[path = "../mep_systems.rs"]
 mod mep_systems;
 #[path = "../native_current_records.rs"]

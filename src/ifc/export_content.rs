@@ -5296,15 +5296,19 @@ pub(super) fn contain_in_spaces(entities: &mut Vec<entities::IfcEntity>) {
     }
 }
 
-/// A room's or an Area's `Pset_SpaceCommon` (RE-153, #763), as Revit's
-/// export writes it: `Reference` (`IfcIdentifier`) its name and number, or
-/// its name alone where it has no number (RE-196), and `IsExternal`
-/// (RE-193). `None` when none was read. A room's Floor Finish is in
-/// [`space_covering_property_set`].
+/// A room's, an Area's or a MEP space's `Pset_SpaceCommon` (RE-153,
+/// #763), as Revit's export writes it: `Reference` (`IfcIdentifier`) its
+/// name and number, or its name alone where it has no number (RE-196),
+/// and `IsExternal` (RE-193). `None` when none was read. A room's Floor
+/// Finish is in [`space_covering_property_set`].
 fn space_common_property_set(decoded: &DecodedElement) -> Option<PropertySet> {
     use crate::partition_schema_mvp as mvp;
     let family_space = space_by_export_value(decoded);
-    if decoded.class != "Room" && decoded.class != "Area" && !family_space {
+    if decoded.class != "Room"
+        && decoded.class != "Area"
+        && decoded.class != "Space"
+        && !family_space
+    {
         return None;
     }
     let text = |wanted: &str| {

@@ -217,6 +217,18 @@ pub const OST_BUILDING_PAD: i64 = -2_001_263;
 /// intersects it at all (#90, RE-29).
 pub const OST_ROOMS: i64 = -2_000_160;
 
+/// Autodesk `BuiltInCategory.OST_MEPSpaces` — MEP spaces, which Revit's
+/// own exporter emits as `IfcSpace` beside rooms.
+///
+/// Measured on Autodesk's `Snowdon Towers Sample HVAC.rvt` (Revit 2024):
+/// a census of every partition element record carrying this category
+/// finds 134 frames, 67 distinct ElementIds each framed twice, and all
+/// 67 pass the RE-21 instance rule with a 3D box. Their number and name
+/// are the same `ROOM_NUMBER` / `ROOM_NAME` parameter entries a room's
+/// are (66 of the 67), and their record names two Levels, base and
+/// upper limit, where a room's names one.
+pub const OST_MEPSPACES: i64 = -2_003_600;
+
 /// Autodesk `BuiltInCategory.OST_SketchLines` — the lines of a
 /// sketch (floor / roof / ceiling boundary, extrusion profile).
 ///

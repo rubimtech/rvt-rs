@@ -57,6 +57,68 @@ pub fn rooms_from_partition_category_records(
     Ok(rooms)
 }
 
+/// Recover MEP space instances from partition element records.
+///
+/// `OST_MEPSpaces` under the #211 instance rule gives every placed MEP
+/// space its record box, its ElementId and the Level its record names.
+/// Its number and name are the `ROOM_NUMBER` / `ROOM_NAME` parameter
+/// entries a room's are (RE-117), joined by ElementId only; a space
+/// whose entries are not read keeps its record identity and no name.
+/// Upstream writes no `mep_space` today (it reads no MEP space category
+/// from partition records); this fork reader is what fills its
+/// `SpaceKind::mep_space` value, since the exporter keys the kind off
+/// the record's Revit class, `Space`.
+///
+/// Measured on Autodesk's `Snowdon Towers Sample HVAC.rvt` (Revit 2024):
+/// 134 records, 67 distinct ElementIds each framed twice, all 67
+/// exported instances with a 3D box; 66 of the 67 carry number and name
+/// entries, and every record names two Levels (base and upper limit),
+/// which [`super::resolve_base_constraint_levels`] resolves to the base one.
+pub fn spaces_from_partition_category_records(
+    rf: &mut RevitFile,
+    revit_version: u32,
+    level_ids: &BTreeSet<u32>,
+) -> Result<Vec<DecodedElement>> {
+    let Some(records) = category_records(
+        rf,
+        revit_version,
+        crate::partition_element_records::OST_MEPSPACES,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let space_ids: BTreeSet<u32> = records
+        .iter()
+        .filter(|record| record.is_exported_instance())
+        .map(|record| record.element_id)
+        .collect();
+    let entries = crate::partition_room_parameters::scan_room_parameter_entries(
+        rf,
+        revit_version,
+        &space_ids,
+    );
+    let mut spaces = instances_from_records(records, "Space", level_ids);
+    for space in &mut spaces {
+        let Some((number, name)) = space.id.and_then(|id| entries.get(&id)) else {
+            continue;
+        };
+        space
+            .fields
+            .push(("m_name".into(), InstanceField::String(name.clone())));
+        space.fields.push((
+            ROOM_NUMBER_FIELD.into(),
+            InstanceField::String(number.clone()),
+        ));
+        space.fields.push((
+            ROOM_PARAMETER_SOURCE_FIELD.into(),
+            InstanceField::String(
+                crate::partition_room_parameters::ROOM_PARAMETER_ENTRY_SOURCE.into(),
+            ),
+        ));
+    }
+    Ok(spaces)
+}
+
 /// Give each room in `rooms` the number and name its parameter entries
 /// hold (RE-117), in place of any read before that differs; a room whose
 /// block agrees keeps the block as its source.

@@ -89,6 +89,9 @@ pub struct PartitionSchemaMvp {
     pub levels: Vec<DecodedElement>,
     pub materials: Vec<DecodedElement>,
     pub rooms: Vec<DecodedElement>,
+    /// Placed MEP spaces from their partition element records, written as
+    /// `IfcSpace` ([`crate::partition_element_records::OST_MEPSPACES`]).
+    pub spaces: Vec<DecodedElement>,
     /// Placed Areas from their partition chain records, written as
     /// `IfcSpace` (#763, [`crate::partition_area_records`]).
     pub areas: Vec<DecodedElement>,
@@ -118,6 +121,7 @@ impl PartitionSchemaMvp {
             self.levels.len()
                 + self.materials.len()
                 + self.rooms.len()
+                + self.spaces.len()
                 + self.areas.len()
                 + self.columns.len()
                 + self.walls.len()
@@ -129,6 +133,7 @@ impl PartitionSchemaMvp {
         out.extend(self.levels);
         out.extend(self.materials);
         out.extend(self.rooms);
+        out.extend(self.spaces);
         out.extend(self.areas);
         out.extend(self.columns);
         out.extend(self.walls);
@@ -462,6 +467,11 @@ pub fn recover_partition_schema_mvp(
     // floor-to-ceiling extent, a number, a name and a host Level, none
     // of which a partition *string* can supply.
     out.rooms = rooms_from_partition_category_records(rf, revit_version, &level_ids)?;
+    // MEP spaces from element records, written as `IfcSpace` (fork):
+    // the same instance rule and ROOM_NUMBER / ROOM_NAME entries as a
+    // room's, with `resolve_base_constraint_levels` below taking the
+    // base of the two Levels a space names.
+    out.spaces = spaces_from_partition_category_records(rf, revit_version, &level_ids)?;
     // Their outlines from the faces of their stored solids (RE-101).
     attach_room_outlines(rf, revit_version, &mut out.rooms);
     // Their heights from their native records (RE-255).
@@ -514,6 +524,7 @@ pub fn recover_partition_schema_mvp(
         &mut out.windows,
         &mut out.slabs,
         &mut out.rooms,
+        &mut out.spaces,
         &mut out.products,
     ];
     resolve_base_constraint_levels(revit_version, &level_elevations, &mut record_backed);
