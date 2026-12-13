@@ -11,6 +11,12 @@
 //! model as deterministic ISO 10303-21 text, and [`gltf`], [`sheet`] and
 //! [`schedule_csv`] write the same model as GLB, plan SVG and CSV.
 //!
+//! To build the model as `rvt-ifc` builds it (the exporter, the project phase,
+//! the bodies drawn from saved graphics, Revit's property sets, the
+//! base-quantity switch and the record of unread streams), call
+//! [`run_export`] with [`ExportOptions`]: `rvt-ifc`, `rvt-gltf`, the Python
+//! package, the viewer and `rvt-rs-mcp` all do.
+//!
 //! What is read on which release and input, category by category, is in
 //! `docs/supported-profile.md`, and every export's diagnostics name what was
 //! approximated or left out ([`RvtDocExporter::export_with_diagnostics`]).
@@ -55,11 +61,9 @@
 //! |---|---|
 //! | [`scene_graph`] | Project → storey → element tree + schedule |
 //! | [`pbr`] | Revit Material → glTF PBR mapping |
-//! | [`camera`] | Orbit-camera state + controls |
-//! | [`clipping`] | ClippingPlane + SectionBox + ViewMode |
-//! | [`measure`] | Distance / angle / polygon-area |
-//! | [`annotation`] | Note / leader / polyline / pin markups |
-//! | [`share`] | ViewerState URL-fragment serialization |
+//! | [`camera`] | Orbit-camera state |
+//! | [`clipping`] | SectionBox + ViewMode |
+//! | [`share`] | ViewerState URL-fragment decoding |
 //! | [`gltf`] | glTF 2.0 GLB binary exporter |
 //! | [`sheet`] | 2D SVG plan view emission |
 //! | [`schedule_csv`] | Element and room schedules as CSV (spreadsheets) |
@@ -68,30 +72,34 @@
 //!
 //! 1. `IfcModel` produced via [`RvtDocExporter`]
 //! 2. [`scene_graph::build_scene_graph`] for the navigation tree
-//! 3. [`scene_graph::CategoryFilter`] applied per user toggles
-//! 4. [`gltf::model_to_glb`] for the 3D canvas, or
+//! 3. [`gltf::model_to_glb`] for the 3D canvas, or
 //!    [`sheet::render_plan_svg`] for the 2D drawing panel
-//! 5. [`camera::CameraState`] + [`clipping::ViewMode`] drive the
-//!    viewport's projection + spatial filter
-//! 6. [`scene_graph::element_info_panel`] powers click-to-inspect
-//! 7. [`share::encode_to_fragment`] serializes the whole state into
-//!    a URL for collaboration
+//! 4. [`scene_graph::element_info_panel`] powers click-to-inspect
 // Tracker: IFC-01, M5-05, VW1-05, VW1-15, VW1-06, VW1-07, VW1-13, VW1-12, VW1-24, VW1-04, VW1-11.
 
 use crate::Result;
 
-pub mod annotation;
 pub mod body_geometry;
 pub mod camera;
 pub mod category_map;
 pub mod clipping;
 pub mod compare;
+pub mod element_diff;
+pub mod element_provenance;
+pub mod element_record_stages;
 pub mod entities;
 pub mod export_content;
+pub mod export_decisions;
+mod export_pipeline;
+pub mod family_extrusions;
+mod family_revolutions;
 pub mod from_decoded;
 pub mod gltf;
-pub mod measure;
+mod mesh_volume;
+mod mesh_wall_quantities;
+mod multistory_stairs;
 pub mod pbr;
+mod ramp_flights;
 pub mod revit_property_sets;
 pub mod revit_set_placement;
 pub mod saved_meshes;
@@ -101,11 +109,17 @@ pub mod share;
 pub mod sheet;
 pub mod standard_property_sets;
 pub mod step_writer;
+mod storey_properties;
+mod wall_cut_openings;
 
 pub use export_content::{
     ELEMENT_RECORD_PROPERTY_SET, ExportContentPolicy, is_misleading_proxy_class,
 };
-pub use from_decoded::{BuilderOptions, ElementInput, build_ifc_model, entity_type_histogram};
+pub use export_pipeline::{
+    ExportKind, ExportNote, ExportOptions, ExportRun, SavedMeshChoice, run_export,
+    run_export_with_limits, run_export_with_limits_and_control,
+};
+pub use from_decoded::{BuilderOptions, ElementInput, build_ifc_model};
 pub use step_writer::write_step;
 
 /// In-memory IFC model — what a successful export produces. Wire format
@@ -172,12 +186,40 @@ pub struct IfcModel {
     /// every element named `Family:Type` by an IFC type object of its type.
     #[serde(default)]
     pub element_type_ids: std::collections::BTreeMap<u32, u32>,
+    /// The ElementIds of the framing elements written as `IfcMember`
+    /// (#2283): the saved-mesh pass gives them a beam's quantities, in the
+    /// member's set, where it would give a mullion its own.
+    #[serde(default)]
+    pub framing_members: std::collections::BTreeSet<u32>,
+    /// The ElementIds of the stair runs whose native graph holds a sketched
+    /// run cell (#2110): the type writer takes the Revit 2027 `USERDEFINED`
+    /// step only for a flight type all of whose flights are such runs.
+    #[serde(default)]
+    pub sketched_runs: std::collections::BTreeSet<u32>,
+    /// The ElementIds of the stairs with no run revit-ifc counts as a
+    /// flight, every run being sketched on a path of more than one segment
+    /// (#2110): the type writer takes the Revit 2027 `USERDEFINED` step for a
+    /// stair type only where every stair it types is one.
+    #[serde(default)]
+    pub stairs_without_flights: std::collections::BTreeSet<u32>,
     /// Further property sets of each type object, by its type's ElementId:
     /// Revit's own sets of the type's parameters (RE-210,
     /// [`revit_property_sets`]). The writer adds each to the type object's
     /// `HasPropertySets`, merged into a set of the same name.
     #[serde(default)]
     pub type_property_sets: std::collections::BTreeMap<u32, Vec<entities::PropertySet>>,
+    /// The standard property sets of each type object, by its type's
+    /// ElementId and the STEP name of the type entity (`IFCWALLTYPE`): the
+    /// common set's `FireRating` and `LoadBearing` (RE-286; no `IsExternal`,
+    /// on which Revit's exporters disagree) and a stair or flight type's
+    /// dimensions (RE-286). The writer adds
+    /// each to the `HasPropertySets` of the type object of that type and
+    /// entity.
+    #[serde(default)]
+    pub type_entity_sets: std::collections::BTreeMap<
+        u32,
+        std::collections::BTreeMap<String, Vec<entities::PropertySet>>,
+    >,
     /// Material constituent sets (RE-82): an element without a layer,
     /// profile or single material gets the materials its type's geometry
     /// uses, written as IFC4 `IfcMaterialConstituentSet`, as Revit's
@@ -196,6 +238,110 @@ pub struct IfcModel {
     /// `entities`, so the glTF export and the viewer still draw them.
     #[serde(default)]
     pub body_pieces: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// What each storey's Level gives beyond its name and elevation (W7,
+    /// RE-275), by index into `building_storeys`: the name of its type and
+    /// its `EntranceLevel` parameter.
+    #[serde(default)]
+    pub storey_properties: std::collections::BTreeMap<usize, entities::StoreyProperties>,
+    /// Each door's and window's `OverallWidth` and `OverallHeight`, by index
+    /// into `entities` (RE-93, RE-94, RE-187, RE-215, #810, RE-318). An
+    /// element with no entry gets `$` for both.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub filler_sizes: std::collections::BTreeMap<usize, entities::FillerSize>,
+    /// The steps of the walls' native records that write no further opening
+    /// (RE-321, RE-338), by why: a rectangular wall opening, a cabinet, a
+    /// door in a second wall or a curtain wall whose opening was not proven.
+    /// Counted in `exported.wall_cut_openings_left_out`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wall_cut_openings_left_out: std::collections::BTreeMap<String, usize>,
+    /// The ends of walls with an edited elevation profile whose record joins
+    /// walls there and that were not read, by why, where the faces read do not
+    /// show the end short of or past those walls, so that the wall carries no
+    /// `BodyEndRefusal` (#1410, RE-348). Counted in
+    /// `exported.wall_end_reads_unmarked`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wall_end_reads_unmarked: std::collections::BTreeMap<String, usize>,
+    /// The ends of walls with an edited elevation profile that go on past it, by
+    /// how the line of a sloped end, carried on to the wall's end, stands
+    /// against the top of the wall's box, and the level cut-outs carried
+    /// (#1473, RE-358). Counted in `exported.wall_profile_height_checks`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wall_profile_height_checks: std::collections::BTreeMap<String, usize>,
+    /// The joins between two connectors that the writer leaves out because a
+    /// connector of either end is named with two partners that the two sides'
+    /// lists do not settle, by why (RE-371, #1524): the partner both sides
+    /// name is kept where there is exactly one, and a join is written only
+    /// where each of its ends keeps the other. Counted in
+    /// `exported.port_joins_left_out`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub port_joins_left_out: std::collections::BTreeMap<String, usize>,
+    /// The ramps, by index in `entities`, that Revit's export writes as a
+    /// container (#2007): the export gives each one `IfcRampFlight` that
+    /// carries its body, after every step that sets a body.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub container_ramps: std::collections::BTreeSet<usize>,
+    /// The width of each of `container_ramps` whose record holds one, feet
+    /// (#2186): the export writes it as its flight's
+    /// `Qto_RampFlightBaseQuantities.Width`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ramp_flight_widths: std::collections::BTreeMap<usize, f64>,
+    /// For a door, window or light fixture drawn from its saved graphics whose
+    /// parts are of see-through and other materials, by index in `entities`:
+    /// each part's triangles in the order its body holds them, and the model
+    /// material its render style names (#2112). The glTF writer draws each part
+    /// in that material.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub part_materials: std::collections::BTreeMap<usize, Vec<PartRun>>,
+    /// The site's latitude, longitude and turn for `IfcSite`, set only when the
+    /// export asks for the site (`ExportOptions::site`, RE-505).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_reference: Option<SiteReference>,
+}
+
+/// A site as the IFC export writes it, in the form Revit's export writes it
+/// (RE-505). The latitude and longitude are IFC's compound plane angles,
+/// `IfcSite.RefLatitude` and `RefLongitude`: degrees, minutes, seconds and
+/// millionths of a second, each cut toward zero and each carrying the angle's
+/// sign (equal on 23 models, one with a western longitude; no southern latitude
+/// was measured). The site's placement is turned as the internal x axis is in
+/// shared coordinates, as Revit's export turns it, and true north is +y; the
+/// placement's location stays at the internal origin.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SiteReference {
+    /// North positive.
+    pub latitude: [i64; 4],
+    /// East positive.
+    pub longitude: [i64; 4],
+    /// The `IfcSite` placement's x axis in plan: `(cos t, sin t)` for the turn
+    /// `t` of the internal x axis from the shared x axis.
+    pub x_axis: [f64; 2],
+}
+
+impl SiteReference {
+    /// From degrees: latitude north positive, longitude east positive, and the
+    /// internal x axis's turn from the shared x axis, counter-clockwise.
+    #[must_use]
+    pub fn new(latitude: f64, longitude: f64, internal_x_axis_turn: f64) -> Self {
+        let turn = internal_x_axis_turn.to_radians();
+        Self {
+            latitude: compound(latitude),
+            longitude: compound(longitude),
+            x_axis: [turn.cos(), turn.sin()],
+        }
+    }
+}
+
+// The steps tools/re/geo_site_vs_ifc.py takes, in the same order: rearranged, the
+// floating-point cuts can land on the other side of a boundary.
+fn compound(degrees: f64) -> [i64; 4] {
+    let sign = if degrees < 0.0 { -1 } else { 1 };
+    let degrees = degrees.abs();
+    let d = degrees.trunc();
+    let m = ((degrees - d) * 60.0).trunc();
+    let s = (((degrees - d) * 60.0 - m) * 60.0).trunc();
+    let u = (((((degrees - d) * 60.0 - m) * 60.0) - s) * 1e6).trunc();
+    [d, m, s, u].map(|part| sign * part as i64)
 }
 
 /// A layered element's layers across its thickness (RE-53).
@@ -232,13 +378,30 @@ pub struct LayerBand {
     pub transparency: f64,
 }
 
+/// One saved part's triangles in a door's, window's or light fixture's body,
+/// and, for a see-through part, the material its render style names (#2112).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct PartRun {
+    /// How many of the body's triangles, in order, the part holds.
+    pub triangles: usize,
+    /// Its material, by index in `IfcModel::materials`, where the part is
+    /// see-through and the model holds a material of its render style's name
+    /// with its colour read; `None` for an opaque part or where the model holds
+    /// none, and the part takes the element's material.
+    pub material_index: Option<usize>,
+}
+
 /// GlobalIds Revit's own exporter gives, rebuilt from the file (RE-48,
 /// `crate::revit_global_ids`). Empty when the file does not yield them.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RevitGlobalIds {
     /// The document's `Unique Document GUID` (BasicFileInfo). The GlobalIds
-    /// the writer generates for entities Revit gives none are derived from
-    /// it (#400), so two documents never share one.
+    /// the writer generates for entities Revit gives none, and that belong to
+    /// no other entity, are derived from it (#400), so two documents never
+    /// share one. It changes on every save, so an entity that belongs to
+    /// another is derived from that entity's GlobalId instead (#1854), and an
+    /// element's further pieces from the element's Revit GlobalId (#1840).
     #[serde(default)]
     pub document: Option<String>,
     /// By index in `IfcModel::entities`: building elements and spaces.
@@ -278,9 +441,8 @@ pub struct Storey {
     pub elevation_feet: f64,
 }
 
-/// A single material entry ready for IFC emission. Derived from
-/// a decoded Revit `Material` element via
-/// [`from_decoded::materials_from_revit`].
+/// A single material entry ready for IFC emission, derived from a decoded
+/// Revit `Material` element.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MaterialInfo {
     /// Display name ("Concrete", "Glass - Tinted", "Wood - Oak").
@@ -312,6 +474,12 @@ pub enum ExportDiagnosticsMode {
 pub struct ExportResult {
     pub model: IfcModel,
     pub diagnostics: ExportDiagnostics,
+    /// Every fail-closed decision behind [`ExportDiagnostics::skipped`], one
+    /// per element, none dropped (#1326). Not serialised:
+    /// [`run_export_with_limits_and_control`] makes the bounded
+    /// [`export_decisions::ExportDecisionLog`] of them when asked for.
+    #[serde(skip)]
+    pub decisions: Vec<export_decisions::ExportDecision>,
 }
 
 /// JSON-serialisable export diagnostics sidecar.
@@ -341,6 +509,38 @@ pub struct ExportDiagnostics {
     /// `None` when the stream is absent from the container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formats_latest_integrity: Option<crate::compression::FormatsLatestIntegrity>,
+    /// Each fail-closed decision behind [`Self::skipped`] and the `exported`
+    /// body and outline counts, one entry per element, bounded per reason
+    /// (#1326). Present only when asked for (`rvt-ifc --export-decisions`,
+    /// [`ExportOptions::with_export_decisions`]); without the option the field
+    /// is absent and the diagnostics are the bytes they were. Not written in
+    /// the IFC file; see [`export_decisions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_decisions: Option<export_decisions::ExportDecisionLog>,
+    /// The rooms of an earlier phase the export writes because the project's
+    /// last phase holds no room (#1359, `docs/export-diagnostics.md`). Present
+    /// only when no phase was named and the fallback wrote at least one room;
+    /// absent otherwise, so every other export's diagnostics are the bytes
+    /// they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_phase_fallback: Option<RoomPhaseFallback>,
+}
+
+/// The rooms an export with no phase named writes from an earlier phase,
+/// because the project's last phase holds no room (#1359). Every other
+/// element still follows the last phase; naming a phase (`rvt-ifc --phase`,
+/// Python's `phase=`) is exact and writes none of these.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct RoomPhaseFallback {
+    /// The phase the rooms are written from, the latest that holds any: its
+    /// name, or `ElementId <n>` where the file names none. `--anonymize`
+    /// replaces it.
+    pub phase: String,
+    /// The placed rooms of that phase, each counted once: the rooms the phase
+    /// rule would have left out. Each is then written or left out for its own
+    /// reasons, such as having no body.
+    pub rooms: usize,
 }
 
 /// Where the warning about "Export to IFC As" values the export does not
@@ -349,16 +549,45 @@ pub struct ExportDiagnostics {
 const UNAPPLIED_EXPORT_VALUES: &str = "so each keeps its category's entity (#792):";
 
 impl ExportDiagnostics {
+    /// Whether a resource limit kept a stream from being read whole
+    /// ([`UNREAD_STREAMS_REASON`], #1075), so the export is missing what it
+    /// holds. `rvt-ifc`, `rvt-gltf`, Python's `write_ifc` and the MCP
+    /// server's exports write nothing then unless a partial export is allowed.
+    /// A reader that stopped at its work budget ([`Self::work_budget_stops`])
+    /// does not make an export partial: it is written, with a warning
+    /// (Griffin, 2026-11-12).
+    pub fn is_partial(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|item| item.reason == UNREAD_STREAMS_REASON)
+    }
+
+    /// The readers that stopped at a work budget ([`WORK_BUDGET_REASON`],
+    /// #1833), by name, with how often they stopped on the open file: an
+    /// export made again adds the stops of a reader it runs again. `None`
+    /// when none did.
+    pub fn work_budget_stops(&self) -> Option<&std::collections::BTreeMap<String, usize>> {
+        self.skipped
+            .iter()
+            .find(|item| item.reason == WORK_BUDGET_REASON)
+            .map(|item| &item.classes)
+    }
+
     /// Replace every name these diagnostics take from the project, so they
     /// can be posted publicly: the file name and the project name become
     /// [`crate::redact::ANONYMIZED`], the levels' and the material sample's
     /// names `Level 1`, `Material 1` and so on in their order, and each
     /// skipped element's sample name, which can name its family and type,
-    /// `element-<ElementId>`. The warning listing "Export to IFC As" values
+    /// `element-<ElementId>`, and the phase a left-out room sits in, here, in
+    /// [`Self::room_phase_fallback`] and in the log of decisions ([`export_decisions::ExportDecisionLog::anonymize`]:
+    /// the phase named in the detail of a left-out room's entry, and any other
+    /// detail that is not a code rvt-rs writes). The warning listing "Export to IFC As" values
     /// the export does not apply keeps their count and drops the values,
     /// which the project writes; no other warning carries project text
     /// (counts, releases, type ElementIds, unit identifiers), so none is
-    /// rewritten. Counts, releases, body sources and ElementIds are kept.
+    /// rewritten. Counts, releases, body sources and ElementIds are kept, and
+    /// so is the element provenance: its stream names, offsets and schema class
+    /// names are the file's structure, not its text.
     pub fn anonymize(&mut self) {
         use crate::redact::{ANONYMIZED, anonymize_file_name};
         if let Some(path) = self.input.original_path.as_mut() {
@@ -376,6 +605,9 @@ impl ExportDiagnostics {
             }
         }
         for item in &mut self.skipped {
+            if item.phase.is_some() {
+                item.phase = Some(ANONYMIZED.to_string());
+            }
             for name in &mut item.sample_names {
                 let id = &name[name.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
                 *name = if id.is_empty() {
@@ -384,6 +616,12 @@ impl ExportDiagnostics {
                     format!("element-{id}")
                 };
             }
+        }
+        if let Some(fallback) = self.room_phase_fallback.as_mut() {
+            fallback.phase = ANONYMIZED.to_string();
+        }
+        if let Some(log) = self.export_decisions.as_mut() {
+            log.anonymize();
         }
         for warning in &mut self.warnings {
             if let Some(at) = warning.find(UNAPPLIED_EXPORT_VALUES) {
@@ -589,8 +827,14 @@ pub struct DecodedExportDiagnostics {
     /// Floor used for the below-min count / default export hide.
     #[serde(default = "default_min_element_confidence_serde")]
     pub min_element_confidence: f32,
+    /// The display units of length, area, volume, angle, mass and time, as
+    /// the project's `UnitsElem` sets them (RE-445).
     pub recovered_unit_identifiers: Vec<String>,
+    /// Those of the six whose unit no IFC unit is known for.
     pub unknown_unit_identifiers: Vec<String>,
+    /// The display unit of every spec the project lists, by spec (RE-445).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub project_display_units: std::collections::BTreeMap<String, String>,
     /// The length of each exported wall's native curve, feet, by ElementId
     /// (RE-252):
     /// one of the two lengths Revit's export may write as the wall's
@@ -606,6 +850,28 @@ pub struct DecodedExportDiagnostics {
     /// written in the IFC file.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub walls_type_confirmed: std::collections::BTreeSet<u32>,
+    /// Where each decoded element was read from, by ElementId (#1325): its
+    /// carrier, the stream and byte offset in that stream inflated, where its
+    /// ElementId is stored, its class tag and the class that names in the
+    /// file's schema, and its native record. Present only when asked for
+    /// (`rvt-ifc --element-provenance`,
+    /// [`ExportOptions::with_element_provenance`]): the table is large
+    /// (`docs/export-diagnostics.md`, "Provenance table size"), so without the
+    /// option the field is absent and the diagnostics are the bytes they were
+    /// before it existed. Not written in the IFC file; see
+    /// [`element_provenance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_provenance: Option<element_provenance::ElementProvenanceTable>,
+    /// Where the element records of a Revit 2008 to 2023 file stopped, stage
+    /// by stage, per partition stream and in total (#1389): the markers found,
+    /// those with a declared ElementId, those that gave a record, the placed
+    /// instances, those with volume, the frames kept, the elements handed to the
+    /// export and written, and, when none is written, the stage they stopped at.
+    /// Present only for a file that takes that record layout; absent for Revit
+    /// 2024 and later, whose rejected frames are in `skipped`. Not written in
+    /// the IFC file; see [`element_record_stages`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_record_stages: Option<element_record_stages::ElementRecordStages>,
 }
 
 fn default_min_element_confidence_serde() -> f32 {
@@ -662,6 +928,208 @@ pub struct ExportedModelDiagnostics {
     /// (#409).
     #[serde(default)]
     pub bounding_box_bodies: usize,
+    /// Of the exported `IfcSpace`s, those drawn as their record's bounding
+    /// box (`SpaceOutlineSource` is `record_box`): a room whose outline was
+    /// not read from its stored solid, or a family instance written as a space
+    /// and drawn as its box. Their plan area is the box's, not the space's
+    /// (RE-313). Each is also in `bounding_box_bodies`, except a family
+    /// instance turned or tilted off the model's axes, whose `BodySource`
+    /// names the turned box.
+    #[serde(default)]
+    pub bounding_box_spaces: usize,
+    /// Of the exported Areas that have no body, why, by reason: the
+    /// `AreaBodyRefusal` property of each (RE-317), such as
+    /// `boundary_lines_not_readable` or `point_in_no_single_region`.
+    #[serde(default)]
+    pub area_body_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported floors, roofs and ceilings whose corner vertices are
+    /// shape-edited and that keep their record's box, why, by reason: the
+    /// `SlabShapeRefusal` property of each (#1384, RE-336), such as
+    /// `interior_edge_vertices_or_creases` or `corners_not_in_one_plane`.
+    #[serde(default)]
+    pub slab_shape_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported bodies that are still their record's box after the
+    /// pass that draws a box from the mesh Revit saved for it, why that mesh
+    /// was not used, by reason: the `SavedMeshRefusal` property of each
+    /// (#1645): `no_saved_graphics`, `no_saved_mesh`, `no_triangles`,
+    /// `element_id_shared`, `partial: ` and the decoder diagnostics that
+    /// left the mesh partial (RE-224), their digits written as `#` and joined
+    /// by `; `, or `not_a_candidate: ` and why the pass did not look at the
+    /// element's saved graphics (`whole_drawn_by_its_parts`, `no_location`,
+    /// `no_element_id`, `class_not_in_scope`).
+    #[serde(default)]
+    pub saved_mesh_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls whose base join names a floor, roof or ceiling
+    /// with shape-edited corners and that keep their base, why, by reason: the
+    /// `BaseCoverRefusal` property of each (#1384, RE-336), such as
+    /// `slab_shape_not_read` or `no_element_covers_the_wall_plan`.
+    #[serde(default)]
+    pub wall_base_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls with an edited elevation profile that stop short
+    /// of the walls their record joins at an end and keep the end their record
+    /// gives, why, by reason: the `BodyEndRefusal` property of each (#1396,
+    /// RE-337; #1410, RE-348), such as `joined_wall_not_read`,
+    /// `joined_wall_face_inside_the_wall`, `base_cut_lost_on_extended_plan`,
+    /// `base_not_cut_over_the_extended_plan`, `wall_stands_in_the_added_end` or
+    /// `unread_wall_stands_in_the_added_end`.
+    #[serde(default)]
+    pub wall_end_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls, how many have an end drawn to the walls their
+    /// record joins there, by the `BodyEndSource` property of each (#1410,
+    /// RE-348): `wall_end_stepped_to_joined_walls`. Empty when no wall does.
+    #[serde(default)]
+    pub wall_end_sources: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls cut whole at the floor, roof or footing that
+    /// covers all of their plan but a stub, how many, by where the stub lies:
+    /// the `TopCoverStub` property of each (#1067, RE-375),
+    /// `inside_another_wall`. Revit cuts such a stub with the rest of the wall.
+    /// Empty when no wall is.
+    #[serde(default)]
+    pub wall_top_stubs_cut: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls whose edited elevation profile closes below the top
+    /// of their record box, how many have their top taken at the profile's
+    /// highest point, by the `ProfileTopSource` property of each (#1600,
+    /// RE-378): `wall_top_at_profile_top`. Revit's body ends there, and the
+    /// wall's `Height` is the profile's. Empty when no wall does.
+    #[serde(default)]
+    pub wall_profile_top_sources: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls whose edited elevation profile cuts the wall, how
+    /// many have a cut made in the wall's body (the regions RE-151 reads that no
+    /// pocket of the profile equals) and the openings Revit's export writes for
+    /// the profile (the pockets of the profile against its convex hull) written
+    /// beside it, by the `ProfileCutSource` property of each (#1607, RE-380):
+    /// `wall_profile_cut_in_body`. A wall whose every region a pocket equals has
+    /// no cut (its body is its box and its pockets are its openings), and a wall
+    /// whose regions cannot be cut is voided by them, as before; neither is
+    /// counted. Empty when no wall has a cut.
+    #[serde(default)]
+    pub wall_profile_cuts: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls, how many have their base cut at an element their
+    /// base join names, by the `BodyBaseSource` property of each (#1384,
+    /// RE-336; #1411, RE-349): `wall_base_sloped_at_covering_floor`,
+    /// `wall_base_cut_at_covering_floor`, and the two `_in_part` values of a
+    /// base cut over the part of the plan the element covers.
+    #[serde(default)]
+    pub wall_base_sources: std::collections::BTreeMap<String, usize>,
+    /// The ends drawn by the rule of `wall_end_sources` that depend on the
+    /// order of the walls the record lists: at some height two of them stand
+    /// with faces that differ, so that another order would draw another end
+    /// (`EndOrderDependent` of each wall, #1410, RE-348). The rest of the ends
+    /// would be the same in any order.
+    #[serde(default)]
+    pub wall_ends_order_dependent: usize,
+    /// Of the exported walls with an edited elevation profile that go on past
+    /// it, how many have the profile's cut-out carried on to the wall's end, by
+    /// the `ProfileStubSource` property of each (#1473, RE-358):
+    /// `wall_profile_<what>_past_<where>`, `<what>` being `sloped` (a line
+    /// carried along its slope), `level` (a notch's cut-out carried straight
+    /// out) or `sloped_and_level`, and `<where>` `the_low_end`, `the_high_end`
+    /// or `both_ends` of the profile along its own axis. Empty when no wall
+    /// does.
+    #[serde(default)]
+    pub wall_profile_sources: std::collections::BTreeMap<String, usize>,
+    /// Of the exported walls with an edited elevation profile that go on past
+    /// it and keep, past it, what the profile's opening gives them at an end,
+    /// why, by reason: the `ProfileStubRefusal` property of each (#1473,
+    /// RE-358): `profile_cut_not_read_at_the_wall_end`,
+    /// `profile_level_cut_between_two_lines`,
+    /// `profile_level_cut_spans_the_wall`,
+    /// `profile_stub_longer_than_the_wall_is_thick` or
+    /// `profile_slope_leaves_the_cut`. A wall holds its first reason only, and
+    /// one carried at one end and refused at the other is counted here and in
+    /// `wall_profile_sources`.
+    #[serde(default)]
+    pub wall_profile_refusals: std::collections::BTreeMap<String, usize>,
+    /// Of the exported `IfcSpace`s, the rooms whose outline was read from the
+    /// faces their stored solid lists, up to the solid's own end, where the
+    /// walk of RE-101 did not close them (`SpaceOutlineSource` is
+    /// `stored_solid_faces`, RE-316): equal to Revit's area on every such room
+    /// measured, but bounded by the solid's list of objects and a gap, so a
+    /// closed loop of another element's faces inside the room's box would be
+    /// read as the room's.
+    #[serde(default)]
+    pub resolved_outline_spaces: usize,
+    /// Of the exported `IfcSpace`s, the rooms whose outline was read from the
+    /// edges of their stored solid, where neither the walk of RE-101 nor the
+    /// span of RE-316 reads one (`SpaceOutlineSource` is
+    /// `stored_solid_edges`, #90, RE-374): the outline of the solid's floor,
+    /// read only where the solid is a prism of it up to 4 ft above the floor.
+    #[serde(default)]
+    pub edge_outline_spaces: usize,
+    /// Of the exported `IfcSpace`s, the rooms whose resolved outline is the
+    /// boundary of a region, a column overlapping a wall having been taken
+    /// off it, or falls up to 0.02 ft short of their record box on a side
+    /// (`SpaceOutlineSource` is `stored_solid_approximate`, RE-316): their
+    /// area is approximate, up to 0.68% under Revit's floor area where
+    /// Revit's export does not take the column off.
+    #[serde(default)]
+    pub approximate_outline_spaces: usize,
+    /// The exported `IfcSpace`s by what they are: each one's
+    /// `RvtElementRecordGeometry.SpaceKind` (#1437), `room`, `area`,
+    /// `mep_space` or `family_instance`, taken from the Revit class of the
+    /// record it was read from. Their sum with [`Self::spaces_without_kind`]
+    /// is `by_ifc_type.IFCSPACE`.
+    #[serde(default)]
+    pub space_kinds: std::collections::BTreeMap<String, usize>,
+    /// The exported `IfcSpace`s that carry no `SpaceKind` (#1437): a space whose
+    /// property set is not `RvtElementRecordGeometry` (in principle a wall or
+    /// floor read through the schema walker, whose properties are in
+    /// `RvtWallGeometry` or `RvtFloorGeometry`, with an "Export to IFC As" that
+    /// names `IfcSpace`), which the export leaves without the property rather
+    /// than guess. Zero on every model measured.
+    #[serde(default)]
+    pub spaces_without_kind: usize,
+    /// The steps of the walls' native records that name a rectangular wall
+    /// opening, a fire hose cabinet, a door in a second wall or a curtain
+    /// wall and write no opening for it, by why (RE-321, RE-338):
+    /// `curtain_wall_within_half_foot_of_wall_end`,
+    /// `curtain_wall_box_beside_another_wall`,
+    /// `door_second_wall_parallel_to_door_wall` and the others of
+    /// `docs/export-diagnostics.md`. Empty when every step is written or the
+    /// export has no geometry.
+    #[serde(default)]
+    pub wall_cut_openings_left_out: std::collections::BTreeMap<String, usize>,
+    /// The ends of walls with an edited elevation profile whose record joins
+    /// walls there and that the end rule did not read, by why, where the faces
+    /// of the joined walls read do not show the end short of or past them: the
+    /// wall carries no marker (a `BodyEndRefusal` is only for a wall the faces
+    /// show short or past), so the reasons are counted here alone (#1410,
+    /// RE-348): `end_join_curve_not_at_the_box_end`, `end_join_list_not_read`
+    /// and the refusals of `wall_end_refusals` that are not marked.
+    #[serde(default)]
+    pub wall_end_reads_unmarked: std::collections::BTreeMap<String, usize>,
+    /// The ends of exported walls with an edited elevation profile that go on
+    /// past it, by key (#1473, RE-358): `<carried|kept>_sloped_<low|high>_<rising|falling|level>_<equal|below|above>`
+    /// for a sloped end, by whether the end was carried, which end of the
+    /// profile it is, whether the line rises or falls towards the wall's end,
+    /// and how the line's height there stands against the top of the wall's
+    /// box (equal within 0.001 ft, the box above it, the box below it), and
+    /// `carried_level_<low|high>` for a level cut-out carried. A measurement:
+    /// nothing is carried or kept by it.
+    #[serde(default)]
+    pub wall_profile_height_checks: std::collections::BTreeMap<String, usize>,
+    /// The joins between two connectors that the export leaves out because a
+    /// connector of either end is named with two partners that the two sides'
+    /// lists do not settle, by reason (RE-371, #1524):
+    /// `connector_named_with_conflicting_partners`. A connector has one
+    /// physical partner, so one of two is not real; the partner both sides
+    /// name is kept where there is exactly one. Empty where no connector is
+    /// named with two.
+    #[serde(default)]
+    pub port_joins_left_out: std::collections::BTreeMap<String, usize>,
+    /// The further pieces of an element of separate loops that the STEP
+    /// writer folds into the body of the element that owns them instead of
+    /// writing each as an element (#823, #1424), by IFC entity. They are the
+    /// entities [`step_writer::placements`] marks
+    /// [`step_writer::Placement::Folded`], and are in none of
+    /// [`Self::building_elements`], [`Self::by_ifc_type`] and the other
+    /// counts of the elements the IFC writes. Before #1424 `building_elements`
+    /// and `by_ifc_type` counted them, so their figure from before is the
+    /// written count plus these (per entity, for `by_ifc_type`); the other
+    /// counts took a piece's properties, which clone its owner's, and are not
+    /// recoverable from this. Empty where the export folds none.
+    #[serde(default)]
+    pub body_pieces_folded: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -671,6 +1139,11 @@ pub struct SkippedExportItem {
     pub count: usize,
     pub classes: std::collections::BTreeMap<String, usize>,
     pub sample_names: Vec<String>,
+    /// The phase the left-out elements sit in, for `room_not_in_export_phase`
+    /// (RE-326): the phase's name, or `ElementId <n>` where the file names
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -687,8 +1160,16 @@ pub struct ExportConfidenceSummary {
     /// (`crate::partition_element_records::RECOVERED_CATEGORIES`) the
     /// partition scan found but could not export because no ElementId is attributable
     /// to them (the `element_record_without_element_id` skipped item,
-    /// RE-30). Non-zero means the model is incomplete, and `score` is
-    /// scaled down by the exported share. Zero is not a completeness claim.
+    /// RE-30): they sit in records of ElementIds the element table does not
+    /// declare. More than one cause is known and one has been measured: on
+    /// the one model compared with Revit's export of the same save, all 84 were
+    /// the records of elements deleted since the file's last Save As, which a
+    /// file saved in place keeps and which are not missing elements (#1838).
+    /// An element table read short leaves real elements out, as it did on
+    /// Autodesk's Snowdon Towers 2024 architectural sample before RE-41, and
+    /// other causes are not ruled out. Non-zero means the model may be
+    /// incomplete, and `score` is scaled down by the exported share. Zero is
+    /// not a completeness claim.
     #[serde(default)]
     pub unexported_element_records: usize,
 }
@@ -838,20 +1319,11 @@ fn require_geometry(diagnostics: &ExportDiagnostics, failures: &mut Vec<String>)
     }
 }
 
-/// Trait every IFC exporter implements. Multiple implementations exist
-/// as we phase this up: a null exporter that returns `NotYetImplemented`
-/// for everything, a partial one that emits only project+units, and
-/// eventually a full one.
+/// Trait every IFC exporter implements: [`RvtDocExporter`], the production
+/// exporter, [`DiagnosticRvtDocExporter`], which keeps low-confidence
+/// candidates for research, and [`PlaceholderExporter`].
 pub trait Exporter {
     fn export(&self, rf: &mut crate::RevitFile) -> Result<IfcModel>;
-}
-
-/// Returned by exporters that cannot yet produce a given entity class.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("IFC export not yet implemented: {reason}")]
-#[non_exhaustive]
-pub struct NotYetImplemented {
-    pub reason: String,
 }
 
 /// Placeholder exporter — returns an `IfcModel` whose only filled
@@ -862,9 +1334,6 @@ pub struct NotYetImplemented {
 ///
 /// For the real document-level exporter with spatial hierarchy +
 /// classifications, use [`RvtDocExporter`] instead.
-///
-/// (Renamed from `NullExporter` in v0.1.3 — the old name implied
-/// it returns `NotYetImplemented`, which it does not.)
 #[derive(Debug)]
 pub struct PlaceholderExporter;
 
@@ -893,10 +1362,24 @@ impl Exporter for PlaceholderExporter {
             material_layer_usages: Default::default(),
             element_type_materials: Default::default(),
             element_type_ids: Default::default(),
+            framing_members: Default::default(),
+            sketched_runs: Default::default(),
+            stairs_without_flights: Default::default(),
             type_property_sets: Default::default(),
+            type_entity_sets: Default::default(),
             material_constituent_sets: Vec::new(),
             opening_cuts: Default::default(),
             body_pieces: Default::default(),
+            storey_properties: Default::default(),
+            filler_sizes: Default::default(),
+            wall_cut_openings_left_out: Default::default(),
+            wall_end_reads_unmarked: Default::default(),
+            wall_profile_height_checks: Default::default(),
+            port_joins_left_out: Default::default(),
+            container_ramps: Default::default(),
+            ramp_flight_widths: Default::default(),
+            part_materials: Default::default(),
+            site_reference: None,
         })
     }
 }
@@ -904,8 +1387,17 @@ impl Exporter for PlaceholderExporter {
 impl PlaceholderExporter {
     pub fn export_with_diagnostics(&self, rf: &mut crate::RevitFile) -> Result<ExportResult> {
         let model = self.export(rf)?;
-        let diagnostics = build_export_diagnostics(rf, &model, ExportDiagnosticsMode::Placeholder);
-        Ok(ExportResult { model, diagnostics })
+        let (diagnostics, decisions) = build_export_diagnostics_and_decisions(
+            rf,
+            &model,
+            ExportDiagnosticsMode::Placeholder,
+            crate::walker::WalkerLimits::default(),
+        );
+        Ok(ExportResult {
+            model,
+            diagnostics,
+            decisions,
+        })
     }
 }
 
@@ -1010,14 +1502,38 @@ impl RvtDocExporter {
         quality_mode: ExportQualityMode,
         limits: crate::walker::WalkerLimits,
     ) -> Result<ExportResult> {
-        let model = self.export_with_mode_and_limits(rf, quality_mode, limits)?;
-        let diagnostics = build_export_diagnostics_with_limits(
+        self.export_with_diagnostics_mode_limits_and_control(
+            rf,
+            quality_mode,
+            limits,
+            &crate::control::WalkerControl::default(),
+        )
+    }
+
+    /// Same as [`Self::export_with_diagnostics_mode_and_limits`], with the
+    /// walk's progress reported to `control` and a cancelled token stopping
+    /// the export with [`crate::Error::Cancelled`], as
+    /// [`Self::export_with_mode_limits_and_control`] does for the model alone.
+    /// The diagnostics are built after the walk and report nothing.
+    pub fn export_with_diagnostics_mode_limits_and_control(
+        &self,
+        rf: &mut crate::RevitFile,
+        quality_mode: ExportQualityMode,
+        limits: crate::walker::WalkerLimits,
+        control: &crate::control::WalkerControl,
+    ) -> Result<ExportResult> {
+        let model = self.export_with_mode_limits_and_control(rf, quality_mode, limits, control)?;
+        let (diagnostics, decisions) = build_export_diagnostics_and_decisions(
             rf,
             &model,
             ExportDiagnosticsMode::Default,
             limits,
         );
-        Ok(ExportResult { model, diagnostics })
+        Ok(ExportResult {
+            model,
+            diagnostics,
+            decisions,
+        })
     }
 }
 
@@ -1064,13 +1580,17 @@ impl DiagnosticRvtDocExporter {
         limits: crate::walker::WalkerLimits,
     ) -> Result<ExportResult> {
         let model = self.export_with_limits(rf, limits)?;
-        let diagnostics = build_export_diagnostics_with_limits(
+        let (diagnostics, decisions) = build_export_diagnostics_and_decisions(
             rf,
             &model,
             ExportDiagnosticsMode::DiagnosticProxies,
             limits,
         );
-        Ok(ExportResult { model, diagnostics })
+        Ok(ExportResult {
+            model,
+            diagnostics,
+            decisions,
+        })
     }
 }
 
@@ -1102,6 +1622,23 @@ fn original_file_stem(path: &str) -> Option<String> {
 }
 
 fn export_rvt_doc(
+    rf: &mut crate::RevitFile,
+    mode: RvtDocExportMode,
+    quality_mode: ExportQualityMode,
+    walker_limits: crate::walker::WalkerLimits,
+    control: &crate::control::WalkerControl,
+) -> Result<IfcModel> {
+    rf.report_partition_inflates_to(control);
+    // A reader that stops at its work budget while the model is built is
+    // kept with the file, where the diagnostics read it (#1833).
+    let stops = crate::budget::Notes::open();
+    let result = export_rvt_doc_reporting(rf, mode, quality_mode, walker_limits, control);
+    rf.keep_budget_stops(stops.close());
+    rf.stop_reporting_partition_inflates();
+    result
+}
+
+fn export_rvt_doc_reporting(
     rf: &mut crate::RevitFile,
     mode: RvtDocExportMode,
     quality_mode: ExportQualityMode,
@@ -1184,8 +1721,16 @@ fn export_rvt_doc(
         element_type_ids,
         element_original_symbols,
         element_flips,
-        computed_inverts,
+        _,
         body_pieces,
+        type_entity_sets,
+        record_handoffs,
+        port_joins_left_out,
+        container_ramps,
+        ramp_flight_widths,
+        framing_members,
+        sketched_runs,
+        stairs_without_flights,
     ) = append_production_walker_elements(
         rf,
         &mut entities,
@@ -1206,15 +1751,22 @@ fn export_rvt_doc(
     // `apply_element_record_storeys`, whose replacement half is a
     // no-op once the storeys carry real, distinct elevations.
     let mut level_storey_bind = crate::level_bind::LevelStoreyBind::new();
-    if let Some(revit_version) = layout {
+    let mut storey_properties = std::collections::BTreeMap::new();
+    let levels_read = layout.is_some_and(|revit_version| {
         apply_partition_level_storeys(
             rf,
             revit_version,
             &mut entities,
             &mut building_storeys,
             &mut level_storey_bind,
-        );
-    }
+            &mut storey_properties,
+        )
+    });
+    // Recovered Levels none of which is a building story: Revit's export of
+    // such a file has no storey, and contains its elements in the building
+    // (revit-ifc `Exporter.BeginDocumentExportCommon`; #1842). No storey is
+    // made up for it from walls or element heights below.
+    let no_building_story = levels_read && building_storeys.is_empty();
 
     // RE-14.3 / RE-15 — shared partition ArcWall path. Production
     // `iter_elements` also merges validated ArcWalls as
@@ -1226,67 +1778,60 @@ fn export_rvt_doc(
     // See `reports/element-framing/RE-14.3-synthesis.md` and
     // `reports/element-framing/RE-15-arcwall-trailer-synthesis.md`.
     if let Some(revit_version) = layout {
-        if let Ok(scan) = crate::partition_arc_walls::scan_partition_arc_walls_with_limits(
-            rf,
-            revit_version,
-            walker_limits,
-        ) {
-            let level_names = collect_partition_building_storey_names(rf);
-            let recovery = crate::partition_arc_walls::recover_storeys_from_arc_walls(
-                &scan.walls,
-                &level_names,
-            );
-            if building_storeys.is_empty() {
-                building_storeys = recovery.storeys;
-            }
-            let existing_ids: std::collections::HashSet<u32> = entities
-                .iter()
-                .filter_map(|e| match e {
-                    entities::IfcEntity::BuildingElement { type_guid, .. } => {
-                        type_guid.as_ref().and_then(|g| g.parse().ok())
-                    }
-                    _ => None,
-                })
-                .collect();
-            for wall in &scan.walls {
-                if let Some(id) = wall.element_id() {
-                    if existing_ids.contains(&id) {
-                        continue;
-                    }
+        let scan = rf.memoised_arc_wall_scan(revit_version, walker_limits);
+        let level_names = collect_partition_building_storey_names(rf);
+        let recovery =
+            crate::partition_arc_walls::recover_storeys_from_arc_walls(&scan.walls, &level_names);
+        if building_storeys.is_empty() && !no_building_story {
+            building_storeys = recovery.storeys;
+        }
+        let existing_ids: std::collections::HashSet<u32> = entities
+            .iter()
+            .filter_map(|e| match e {
+                entities::IfcEntity::BuildingElement { type_guid, .. } => {
+                    type_guid.as_ref().and_then(|g| g.parse().ok())
                 }
-                let geometry = if policy.include_geometry {
-                    arcwall_geometry_from_partition_wall(wall)
-                } else {
-                    None
-                };
-                let storey_index = wall.base_elevation_feet().and_then(|elev| {
-                    crate::partition_arc_walls::storey_index_for_elevation(&building_storeys, elev)
-                });
-                let property_set = arcwall_property_set(wall);
-                let name = match wall.element_id() {
-                    Some(id) => format!("ArcWall-{id}"),
-                    None => format!("ArcWall-{}-{}", wall.partition, wall.offset),
-                };
-                entities.push(entities::IfcEntity::BuildingElement {
-                    ifc_type: "IFCWALL".to_string(),
-                    name,
-                    type_guid: wall.element_id().map(|id| id.to_string()),
-                    predefined_type: category_map::lookup("ArcWall")
-                        .and_then(|m| m.predefined_type)
-                        .map(str::to_string),
-                    storey_index,
-                    material_index: None,
-                    property_set,
-                    location_feet: geometry.as_ref().map(|(location, _, _)| *location),
-                    rotation_radians: geometry.as_ref().map(|(_, rotation, _)| *rotation),
-                    extrusion: geometry.map(|(_, _, extrusion)| extrusion),
-                    host_element_index: None,
-                    material_layer_set_index: None,
-                    material_profile_set_index: None,
-                    solid_shape: None,
-                    representation_map_index: None,
-                });
+                _ => None,
+            })
+            .collect();
+        for wall in &scan.walls {
+            // Every match the scan keeps has an ElementId whose native record is
+            // a wall (RE-440): one with none is left out there.
+            let Some(id) = wall.element_id() else {
+                continue;
+            };
+            if existing_ids.contains(&id) {
+                continue;
             }
+            let geometry = if policy.include_geometry {
+                arcwall_geometry_from_partition_wall(wall)
+            } else {
+                None
+            };
+            let storey_index = wall.base_elevation_feet().and_then(|elev| {
+                crate::partition_arc_walls::storey_index_for_elevation(&building_storeys, elev)
+            });
+            let property_set = arcwall_property_set(wall);
+            let name = format!("ArcWall-{id}");
+            entities.push(entities::IfcEntity::BuildingElement {
+                ifc_type: "IFCWALL".to_string(),
+                name,
+                type_guid: Some(id.to_string()),
+                predefined_type: category_map::lookup("ArcWall")
+                    .and_then(|m| m.predefined_type)
+                    .map(str::to_string),
+                storey_index,
+                material_index: None,
+                property_set,
+                location_feet: geometry.as_ref().map(|(location, _, _)| *location),
+                rotation_radians: geometry.as_ref().map(|(_, rotation, _)| *rotation),
+                extrusion: geometry.map(|(_, _, extrusion)| extrusion),
+                host_element_index: None,
+                material_layer_set_index: None,
+                material_profile_set_index: None,
+                solid_shape: None,
+                representation_map_index: None,
+            });
         }
     }
 
@@ -1302,9 +1847,12 @@ fn export_rvt_doc(
     // sees the whole record set, and before the geometry strip so the
     // no-geometry modes (where no record bbox was attached in the
     // first place) find nothing to bind and change nothing.
-    apply_element_record_storeys(&mut entities, &mut building_storeys);
-    // RE-157: a pipe's invert is above its storey, known only now.
-    export_content::pipe_inverts_above_storeys(&mut entities, &building_storeys, &computed_inverts);
+    apply_element_record_storeys(
+        &mut entities,
+        &mut building_storeys,
+        &mut storey_properties,
+        no_building_story,
+    );
     // B63: a room's furniture, fixtures and equipment are contained in its
     // space, which needs both on their storeys.
     export_content::contain_in_spaces(&mut entities);
@@ -1313,6 +1861,17 @@ fn export_rvt_doc(
     // #824: the openings a face-hosted door's or window's symbol cuts in the
     // element whose face hosts it.
     attach_hosted_cut_openings(rf, &mut entities);
+    // RE-321: the openings a rectangular wall opening, a cabinet, a door in
+    // a second wall and a curtain wall cut in a wall, which nothing fills.
+    let early_opening_cuts = policy
+        .include_geometry
+        .then(|| opening_cuts_through_hosts(&entities, &record_handoffs));
+    let wall_cut_openings_left_out = match &early_opening_cuts {
+        Some(cuts) => {
+            wall_cut_openings::attach_wall_cut_openings(rf, &mut entities, cuts, &record_handoffs)
+        }
+        None => Default::default(),
+    };
 
     if !policy.include_geometry {
         export_content::strip_building_element_geometry(&mut entities);
@@ -1341,7 +1900,31 @@ fn export_rvt_doc(
     material_constituent_sets.extend(layer_constituent_sets);
     let material_profile_sets =
         material_profile_sets_from_sections(&mut entities, &mut material_constituent_sets);
-    let opening_cuts = opening_cuts_through_hosts(&entities);
+    let opening_cuts = early_opening_cuts
+        .unwrap_or_else(|| opening_cuts_through_hosts(&entities, &record_handoffs));
+    let filler_sizes = filler_sizes_from_handoffs(&record_handoffs);
+    let mut wall_end_reads_unmarked = std::collections::BTreeMap::<String, usize>::new();
+    for property in record_handoffs.values().flatten() {
+        if let (export_content::WALL_END_NOT_MARKED_PROPERTY, entities::PropertyValue::Text(why)) =
+            (property.name.as_str(), &property.value)
+        {
+            *wall_end_reads_unmarked.entry(why.clone()).or_insert(0) += 1;
+        }
+    }
+
+    if policy.include_geometry {
+        apply_placement_origins(&mut entities, &record_handoffs, &opening_cuts);
+        // #1607: after everything that reads a wall's body or its openings.
+        export_content::cut_wall_profiles(&mut entities);
+    }
+    let mut wall_profile_height_checks = std::collections::BTreeMap::<String, usize>::new();
+    for property in record_handoffs.values().flatten() {
+        if let (export_content::WALL_PROFILE_CHECK_PROPERTY, entities::PropertyValue::Text(key)) =
+            (property.name.as_str(), &property.value)
+        {
+            *wall_profile_height_checks.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
 
     Ok(IfcModel {
         project_name,
@@ -1359,11 +1942,90 @@ fn export_rvt_doc(
         material_layer_usages,
         element_type_materials,
         element_type_ids,
+        framing_members,
+        sketched_runs,
+        stairs_without_flights,
         type_property_sets: Default::default(),
+        type_entity_sets,
         material_constituent_sets,
         opening_cuts,
         body_pieces,
+        storey_properties,
+        filler_sizes,
+        wall_cut_openings_left_out,
+        wall_end_reads_unmarked,
+        wall_profile_height_checks,
+        port_joins_left_out,
+        container_ramps,
+        ramp_flight_widths,
+        part_materials: Default::default(),
+        site_reference: None,
     })
+}
+
+/// RE-361 (#1494): a door set in no wall is placed at its stored origin, as
+/// Revit's export places it, where its hand-offs hold one
+/// ([`export_content::PLACEMENT_ORIGIN_PROPERTIES`]). Its record box stays where
+/// it is in the world: the body becomes the box's rectangle placed at the old
+/// centre, turned with the element, so a saved mesh, which is taken in the
+/// element's frame after this, is in the new frame. Run last, after the
+/// storeys are bound by the element's base and the openings are cut, which
+/// read the box's centre and base. A door that has gained a host, an opening,
+/// a shape of its own or a representation map keeps its placement.
+fn apply_placement_origins(
+    entities: &mut [entities::IfcEntity],
+    record_handoffs: &std::collections::BTreeMap<usize, Vec<entities::Property>>,
+    opening_cuts: &std::collections::BTreeMap<usize, entities::OpeningCut>,
+) {
+    for (&index, handoffs) in record_handoffs {
+        let [Some(ox), Some(oy), Some(oz)] =
+            export_content::PLACEMENT_ORIGIN_PROPERTIES.map(|name| handoff_length(handoffs, name))
+        else {
+            continue;
+        };
+        if opening_cuts.contains_key(&index) {
+            continue;
+        }
+        let Some(entities::IfcEntity::BuildingElement {
+            ifc_type,
+            location_feet: Some(location),
+            rotation_radians,
+            extrusion: Some(body),
+            solid_shape,
+            host_element_index: None,
+            representation_map_index: None,
+            property_set: Some(set),
+            ..
+        }) = entities.get_mut(index)
+        else {
+            continue;
+        };
+        if !ifc_type.eq_ignore_ascii_case("IfcDoor")
+            || solid_shape.is_some()
+            || body.profile_override.is_some()
+        {
+            continue;
+        }
+        let (sin, cos) = rotation_radians.unwrap_or(0.0).sin_cos();
+        let (dx, dy) = (location[0] - ox, location[1] - oy);
+        *solid_shape = Some(entities::SolidShape::PlacedExtrusion {
+            profile: entities::ProfileDef::Rectangle {
+                width_feet: body.width_feet,
+                depth_feet: body.depth_feet,
+            },
+            origin_feet: [dx * cos + dy * sin, dy * cos - dx * sin, location[2] - oz],
+            axis: [0.0, 0.0, 1.0],
+            ref_direction: [1.0, 0.0, 0.0],
+            depth_feet: body.height_feet,
+        });
+        *location = [ox, oy, oz];
+        set.properties.push(entities::Property {
+            name: export_content::PLACEMENT_ORIGIN_SOURCE_PROPERTY.into(),
+            value: entities::PropertyValue::Text(
+                export_content::NO_OPENING_PLACEMENT_ORIGIN_SOURCE.into(),
+            ),
+        });
+    }
 }
 
 /// #227: each door or window whose body is a plain rectangular extrusion
@@ -1376,11 +2038,13 @@ fn export_rvt_doc(
 /// the body-shaped opening.
 fn opening_cuts_through_hosts(
     entities: &[entities::IfcEntity],
+    record_handoffs: &std::collections::BTreeMap<usize, Vec<entities::Property>>,
 ) -> std::collections::BTreeMap<usize, entities::OpeningCut> {
     const MAX_THICKNESS_FEET: f64 = 3.0;
     let mut cuts = std::collections::BTreeMap::new();
     for (index, entity) in entities.iter().enumerate() {
         let entities::IfcEntity::BuildingElement {
+            ifc_type,
             host_element_index: Some(host),
             extrusion: Some(body),
             solid_shape: None,
@@ -1395,9 +2059,13 @@ fn opening_cuts_through_hosts(
         if body.profile_override.is_some() {
             continue;
         }
+        let handoffs = record_handoffs
+            .get(&index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let window_cut =
-            |base: Option<entities::OpeningCut>| filler_type_cut(entity, base).or(base);
-        if let Some(cut) = tapered_host_window_cut(entity, &entities[*host]) {
+            |base: Option<entities::OpeningCut>| filler_type_cut(entity, handoffs, base).or(base);
+        if let Some(cut) = tapered_host_window_cut(entity, handoffs, &entities[*host]) {
             if let Some(cut) = window_cut(Some(cut)) {
                 cuts.insert(index, cut);
             }
@@ -1434,28 +2102,94 @@ fn opening_cuts_through_hosts(
         };
         let (x_band, y_band) = (band(axes[0]), band(axes[1]));
         let (x_width, y_width) = (x_band.1 - x_band.0, y_band.1 - y_band.0);
+        // RE-225: where a window's symbol cuts a solid and no loop, Revit's
+        // export cuts the opening to that solid: as deep across the wall as
+        // the solid's Y extent, centred on the wall, and as tall as its Z
+        // extent, down from the body's top (the BIM4LCA office's windows).
+        // A door's keeps its box: on the office its solid gives none of
+        // Revit's openings.
+        let solid = cut_solid_size(handoffs).filter(|_| ifc_type.eq_ignore_ascii_case("IfcWindow"));
+        let solid_z = solid.map(|[_, _, height]| [body.height_feet - height, height]);
         let cut = if y_width <= MAX_THICKNESS_FEET && y_width < x_width / 2.0 && y_width > 0.0 {
             Some(entities::OpeningCut {
                 x_dim_feet: body.width_feet,
-                y_dim_feet: y_width,
+                y_dim_feet: solid.map_or(y_width, |[_, depth, _]| depth),
                 centre_feet: [0.0, (y_band.0 + y_band.1) / 2.0],
-                z_range_feet: None,
+                z_range_feet: solid_z,
             })
         } else if x_width <= MAX_THICKNESS_FEET && x_width < y_width / 2.0 && x_width > 0.0 {
             Some(entities::OpeningCut {
-                x_dim_feet: x_width,
+                x_dim_feet: solid.map_or(x_width, |[_, depth, _]| depth),
                 y_dim_feet: body.depth_feet,
                 centre_feet: [(x_band.0 + x_band.1) / 2.0, 0.0],
-                z_range_feet: None,
+                z_range_feet: solid_z,
             })
         } else {
             None
         };
-        if let Some(cut) = window_cut(cut) {
+        let cut = if solid.is_some() {
+            cut
+        } else {
+            window_cut(cut)
+        };
+        if let Some(cut) = cut {
             cuts.insert(index, cut);
         }
     }
     cuts
+}
+
+/// The extents along X, Y and Z of the solid a door's or window's symbol
+/// cuts where it cuts no loop (RE-225,
+/// [`export_content::CUT_SOLID_SIZE_PROPERTIES`]), feet.
+fn cut_solid_size(handoffs: &[entities::Property]) -> Option<[f64; 3]> {
+    let [width, depth, height] = export_content::CUT_SOLID_SIZE_PROPERTIES;
+    Some([
+        handoff_positive_length(handoffs, width)?,
+        handoff_positive_length(handoffs, depth)?,
+        handoff_positive_length(handoffs, height)?,
+    ])
+}
+
+/// Each door's and window's `OverallWidth` and `OverallHeight` from its
+/// hand-offs, by entity index, and whether its symbol cuts an outline.
+///
+/// RE-93, RE-94: they are its opening's, which Revit's export writes there.
+/// RE-187: a door with no opening read takes its type's Width and Height,
+/// which Revit's export writes there too. RE-215: before either, the extents
+/// of the outline the symbol that draws it cuts, which Revit's exporter sizes
+/// it from. #810: where the symbol cuts no loop and no opening is read, the
+/// record box along its own X axis and its height, ahead of the type's size,
+/// which on the BIM4LCA office is 10 mm short of Revit's. RE-318: where the
+/// symbol's saved graphics hold lines of no category, their extent along X is
+/// the width, ahead of the record box's.
+fn filler_sizes_from_handoffs(
+    record_handoffs: &std::collections::BTreeMap<usize, Vec<entities::Property>>,
+) -> std::collections::BTreeMap<usize, entities::FillerSize> {
+    let [.., width_key, height_key] = export_content::FILLER_OPENING_PROPERTIES;
+    let [type_width, type_height] = export_content::DOOR_TYPE_SIZE_PROPERTIES;
+    let [cut_width, cut_height] = export_content::CUT_LOOP_SIZE_PROPERTIES;
+    let [box_width, box_height] = export_content::INSTANCE_BOX_SIZE_PROPERTIES;
+    record_handoffs
+        .iter()
+        .filter_map(|(&index, handoffs)| {
+            let length = |key: &str| handoff_positive_length(handoffs, key);
+            let symbol_width = length(export_content::SYMBOL_WIRE_WIDTH_PROPERTY);
+            let (height_feet, width_feet) = length(cut_height)
+                .zip(length(cut_width))
+                .or_else(|| length(height_key).zip(length(width_key)))
+                .or_else(|| length(box_height).zip(symbol_width.or_else(|| length(box_width))))
+                .or_else(|| length(type_height).zip(length(type_width)))?;
+            Some((
+                index,
+                entities::FillerSize {
+                    width_feet,
+                    height_feet,
+                    cut_loop: length(cut_width).is_some(),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// A length property of an element's own property set, feet.
@@ -1483,6 +2217,7 @@ fn length_property(entity: &entities::IfcEntity, wanted: &str) -> Option<f64> {
 /// its origin read, and the host is tapered with its thickness read.
 fn tapered_host_window_cut(
     filler: &entities::IfcEntity,
+    handoffs: &[entities::Property],
     host: &entities::IfcEntity,
 ) -> Option<entities::OpeningCut> {
     let entities::IfcEntity::BuildingElement {
@@ -1515,7 +2250,7 @@ fn tapered_host_window_cut(
     }
     let thickness = length_property(host, "Thickness").filter(|t| t.is_finite() && *t > 0.0)?;
     let [ox, oy] =
-        export_content::INSTANCE_ORIGIN_PROPERTIES.map(|name| length_property(filler, name));
+        export_content::INSTANCE_ORIGIN_PROPERTIES.map(|name| handoff_length(handoffs, name));
     let origin = [ox?, oy?];
     // The window must run along its host's line, either way.
     if (rotation - host_rotation).sin().abs() > 1e-6 {
@@ -1536,21 +2271,30 @@ fn tapered_host_window_cut(
     })
 }
 
-/// A real property of an element's own property set.
-fn real_property(entity: &entities::IfcEntity, wanted: &str) -> Option<f64> {
-    let entities::IfcEntity::BuildingElement {
-        property_set: Some(set),
-        ..
-    } = entity
-    else {
-        return None;
-    };
-    set.properties
-        .iter()
-        .find_map(|property| match &property.value {
-            entities::PropertyValue::Real(value) if property.name == wanted => Some(*value),
-            _ => None,
-        })
+/// A length among an element's hand-offs, feet.
+fn handoff_length(handoffs: &[entities::Property], wanted: &str) -> Option<f64> {
+    handoffs.iter().find_map(|property| match &property.value {
+        entities::PropertyValue::LengthFeet(value) if property.name == wanted => Some(*value),
+        _ => None,
+    })
+}
+
+/// A real among an element's hand-offs.
+fn handoff_real(handoffs: &[entities::Property], wanted: &str) -> Option<f64> {
+    handoffs.iter().find_map(|property| match &property.value {
+        entities::PropertyValue::Real(value) if property.name == wanted => Some(*value),
+        _ => None,
+    })
+}
+
+/// A positive length among an element's hand-offs, feet.
+fn handoff_positive_length(handoffs: &[entities::Property], wanted: &str) -> Option<f64> {
+    handoffs.iter().find_map(|property| match &property.value {
+        entities::PropertyValue::PositiveLengthFeet(value) if property.name == wanted => {
+            Some(*value)
+        }
+        _ => None,
+    })
 }
 
 /// How far a window's record box may reach past the opening its type gives
@@ -1570,6 +2314,7 @@ pub const WINDOW_TRIM_MAX_FEET: f64 = 0.5;
 /// bottom.
 fn filler_type_cut(
     filler: &entities::IfcEntity,
+    handoffs: &[entities::Property],
     base: Option<entities::OpeningCut>,
 ) -> Option<entities::OpeningCut> {
     let entities::IfcEntity::BuildingElement {
@@ -1586,11 +2331,11 @@ fn filler_type_cut(
         return None;
     }
     let [cx, cy, ax, ay, base_z, width, height] = export_content::FILLER_OPENING_PROPERTIES;
-    let centre = [length_property(filler, cx)?, length_property(filler, cy)?];
-    let [ax, ay] = [real_property(filler, ax)?, real_property(filler, ay)?];
-    let base_z = length_property(filler, base_z)?;
-    let width = positive_length_property(filler, width)?;
-    let height = positive_length_property(filler, height)?;
+    let centre = [handoff_length(handoffs, cx)?, handoff_length(handoffs, cy)?];
+    let [ax, ay] = [handoff_real(handoffs, ax)?, handoff_real(handoffs, ay)?];
+    let base_z = handoff_length(handoffs, base_z)?;
+    let width = handoff_positive_length(handoffs, width)?;
+    let height = handoff_positive_length(handoffs, height)?;
     let angle = rotation_radians.unwrap_or(0.0);
     let local_x = [angle.cos(), angle.sin()];
     let local_y = [-angle.sin(), angle.cos()];
@@ -1640,25 +2385,6 @@ fn filler_type_cut(
     } else {
         None
     }
-}
-
-/// A positive length property of an element's own property set, feet.
-fn positive_length_property(entity: &entities::IfcEntity, wanted: &str) -> Option<f64> {
-    let entities::IfcEntity::BuildingElement {
-        property_set: Some(set),
-        ..
-    } = entity
-    else {
-        return None;
-    };
-    set.properties
-        .iter()
-        .find_map(|property| match &property.value {
-            entities::PropertyValue::PositiveLengthFeet(value) if property.name == wanted => {
-                Some(*value)
-            }
-            _ => None,
-        })
 }
 
 /// RE-82: one constituent set per distinct set of type materials, for each
@@ -2143,22 +2869,50 @@ fn revit_model_global_ids(
         rf,
         &levels.iter().map(|level| level.element_id).collect(),
     );
-    out.project = stored.project.clone();
-    out.site = stored.site.clone();
-    out.building = stored.building.clone();
-    let Ok(ids) = crate::revit_global_ids::revit_global_ids(rf) else {
-        return out;
+    // RE-459: where the file stores none, Revit's export gives the project, the
+    // building and the site the project's own GUID with the fake id of each
+    // XORed in, on the releases it was measured on.
+    let revit_year = out.revit_version.unwrap_or(0);
+    let project_guid = crate::revit_global_ids::project_guid_of(rf)
+        .filter(|_| crate::revit_global_ids::PROJECT_GUID_RELEASES.contains(&revit_year));
+    let project_level = |stored: &Option<String>, fake_id: i32| {
+        stored.clone().or_else(|| {
+            project_guid
+                .map(|guid| crate::revit_global_ids::revit_ifc_global_id(guid, fake_id as u32))
+        })
     };
-    let revit_version = rf.basic_file_info().map(|info| info.version).unwrap_or(0);
+    out.project = project_level(&stored.project, crate::revit_global_ids::PROJECT_ELEMENT_ID);
+    out.site = project_level(&stored.site, crate::revit_global_ids::SITE_ELEMENT_ID);
+    out.building = project_level(
+        &stored.building,
+        crate::revit_global_ids::BUILDING_ELEMENT_ID,
+    );
+    let ids = crate::revit_global_ids::revit_global_ids(rf).unwrap_or_default();
+    let revit_version = revit_year;
+    // RE-459: the storeys of a file of 2017 to 2022 are the project's GUID with
+    // the Level's ElementId XORed in, and of 2023 to 2027 each Level's own
+    // episode's; before that, or after, none is written and the writer derives it.
+    let from_project = project_guid
+        .filter(|_| crate::revit_global_ids::PROJECT_GUID_STOREY_RELEASES.contains(&revit_year));
     for (index, storey) in storeys.iter().enumerate() {
         let mut named = levels.iter().filter(|level| level.name == storey.name);
         if let (Some(level), None) = (named.next(), named.next()) {
-            if let Some(global_id) = stored
+            let global_id = stored
                 .levels
                 .get(&level.element_id)
-                .or_else(|| ids.get(&level.element_id))
-            {
-                out.storeys.insert(index, global_id.clone());
+                .cloned()
+                .or_else(|| {
+                    from_project.map(|guid| {
+                        crate::revit_global_ids::revit_ifc_global_id(guid, level.element_id)
+                    })
+                })
+                .or_else(|| {
+                    ids.get(&level.element_id).cloned().filter(|_| {
+                        crate::revit_global_ids::STOREY_EPISODE_RELEASES.contains(&revit_year)
+                    })
+                });
+            if let Some(global_id) = global_id {
+                out.storeys.insert(index, global_id);
             }
         }
     }
@@ -2194,10 +2948,14 @@ fn revit_model_global_ids(
     // (B72). An instance that uses its own geometry has no original symbol;
     // its type, a door's too, is a sub-element of it (`InstanceAsType`).
     let mut doors_and_windows: std::collections::BTreeSet<u32> = Default::default();
+    // The doors and windows set in a host: RE-167 says only that a door with
+    // no host is not flipped.
+    let mut hosted: std::collections::BTreeSet<u32> = Default::default();
     for entity in entities {
         let entities::IfcEntity::BuildingElement {
             ifc_type,
             type_guid: Some(tag),
+            host_element_index,
             ..
         } = entity
         else {
@@ -2208,6 +2966,9 @@ fn revit_model_global_ids(
         }
         if let Ok(id) = tag.parse::<u32>() {
             doors_and_windows.insert(id);
+            if host_element_index.is_some() {
+                hosted.insert(id);
+            }
         }
     }
     for (element, original) in element_original_symbols {
@@ -2223,7 +2984,14 @@ fn revit_model_global_ids(
             continue;
         };
         if doors_and_windows.contains(element) {
-            let flipped = element_flips.get(element).copied().unwrap_or(false);
+            // A hosted door whose flip was not read (its host's frame or its
+            // facing) gets no Revit GlobalId for its type rather than one
+            // hashed with a guessed flip; the writer derives one (#1947).
+            let flipped = match element_flips.get(element) {
+                Some(&flipped) => flipped,
+                None if hosted.contains(element) => continue,
+                None => false,
+            };
             out.element_types.insert(
                 *element,
                 door_type_global_id(global_id, flipped, revit_version),
@@ -2239,15 +3007,6 @@ fn revit_model_global_ids(
 /// type (`IFCFamilyInstanceSubElements.InstanceAsType`).
 const INSTANCE_AS_TYPE: u16 = 2048;
 
-/// Give each family instance written as a distribution element or a proxy a
-/// port for each of its symbol's connectors that Revit's export writes one
-/// for, with its flow direction, joined or not; the writer skips a port a
-/// join has already given it. The ducts' and pipes' ports, written by then,
-/// take their flow direction from the same pass
-/// (`crate::native_connectors::connector_ports`, RE-212), and then every
-/// joined pair is given Revit's directions ([`apply_partner_directions`]). A
-/// file whose release the native record path does not read keeps the ports
-/// of its joins only, with no direction.
 /// How far, in feet, a cut solid's corner may lie from its plan footprint's
 /// and its ends from the host's faces (#824).
 const HOSTED_CUT_TOLERANCE_FEET: f64 = 1e-6;
@@ -2357,10 +3116,34 @@ fn attach_hosted_cut_openings(rf: &mut crate::RevitFile, entities: &mut Vec<enti
     // Revit's export names each after its host and its place among the
     // host's openings, the cutting instance with the highest ElementId first:
     // `Basic Roof:YP-1:2991742:1` is hatch 2896992's, `:4` hatch 2053330's.
-    let mut cut_counts: std::collections::BTreeMap<usize, u32> = Default::default();
+    // The place is among every cut naming the host, counted before any is
+    // declined below: an opening that is not written still takes its number,
+    // so the ones after it keep Revit's names and GlobalIds (#1947).
+    let mut cut_counts: std::collections::BTreeMap<u64, u32> = Default::default();
     let mut cuts = cuts;
     cuts.sort_by_key(|cut| std::cmp::Reverse(cut.instance));
+    // The one building element carrying each tag (`None` where several do),
+    // found once: each cut scanned every entity for its host, cuts × entities
+    // (#1845). The openings join `entities` only after the loop.
+    let mut holders: std::collections::HashMap<&str, Option<usize>> = Default::default();
+    for (index, entity) in entities.iter().enumerate() {
+        if let entities::IfcEntity::BuildingElement {
+            type_guid: Some(held),
+            ..
+        } = entity
+        {
+            holders
+                .entry(held.as_str())
+                .and_modify(|holder| *holder = None)
+                .or_insert(Some(index));
+        }
+    }
     for cut in cuts {
+        let number = {
+            let count = cut_counts.entry(cut.host).or_insert(0);
+            *count += 1;
+            *count
+        };
         let Some(transform) = u32::try_from(cut.instance)
             .ok()
             .and_then(|id| transforms.get(&id))
@@ -2371,12 +3154,10 @@ fn attach_hosted_cut_openings(rf: &mut crate::RevitFile, entities: &mut Vec<enti
             continue;
         };
         let tag = cut.host.to_string();
-        let mut hosts = entities.iter().enumerate().filter(|(_, entity)| {
-            matches!(entity, entities::IfcEntity::BuildingElement { type_guid: Some(held), .. } if *held == tag)
-        });
-        let (Some((host, entity)), None) = (hosts.next(), hosts.next()) else {
+        let Some(&Some(host)) = holders.get(tag.as_str()) else {
             continue;
         };
+        let entity = &entities[host];
         let entities::IfcEntity::BuildingElement {
             name,
             location_feet: Some([x, y, z]),
@@ -2404,13 +3185,11 @@ fn attach_hosted_cut_openings(rf: &mut crate::RevitFile, entities: &mut Vec<enti
                 (dx * cos - dy * sin, dx * sin + dy * cos)
             })
             .collect();
-        let count = cut_counts.entry(host).or_insert(0);
-        *count += 1;
         openings.push(entities::IfcEntity::HostedCutOpening {
             host,
-            number: *count,
+            number,
             tag,
-            name: format!("{name}:{count}"),
+            name: format!("{name}:{number}"),
             outline_feet,
             depth_feet: depth,
         });
@@ -2418,6 +3197,15 @@ fn attach_hosted_cut_openings(rf: &mut crate::RevitFile, entities: &mut Vec<enti
     entities.extend(openings);
 }
 
+/// Give each family instance written as a distribution element or a proxy a
+/// port for each of its symbol's connectors that Revit's export writes one
+/// for, with its flow direction, joined or not; the writer skips a port a
+/// join has already given it. The ducts' and pipes' ports, written by then,
+/// take their flow direction from the same pass
+/// (`crate::native_connectors::connector_ports`, RE-212), and then every
+/// joined pair is given Revit's directions ([`apply_partner_directions`]). A
+/// file whose release the native record path does not read keeps the ports
+/// of its joins only, with no direction.
 fn attach_family_instance_ports(
     rf: &mut crate::RevitFile,
     entities: &mut Vec<entities::IfcEntity>,
@@ -2466,27 +3254,48 @@ fn attach_family_instance_ports(
             id,
             index,
             flow_direction,
+            system_type,
             ..
         } = entity
         else {
             continue;
         };
-        if let Some(&direction) = read.segments.get(&(u64::from(*id), *index)) {
-            *flow_direction =
-                crate::native_connectors::flow_direction_of(direction).map(str::to_string);
+        if let Some(calculation) = read.segments.get(&(u64::from(*id), *index)) {
+            // An Exhaust Air connector is SOURCEANDSINK (RE-371).
+            if calculation.system_type == Some(crate::native_connectors::EXHAUST_AIR) {
+                *flow_direction = Some("SOURCEANDSINK".to_string());
+            } else if let Some(direction) = calculation.direction {
+                *flow_direction =
+                    crate::native_connectors::flow_direction_of(direction).map(str::to_string);
+            }
+            *system_type = calculation
+                .system_type
+                .and_then(crate::native_connectors::distribution_system_of)
+                .map(str::to_string);
         }
     }
     // #869: a connector no placed duct or pipe port joins is at its point in
     // its symbol, through the instance's transform (RE-87).
+    // A duct's tap (RE-371) is on its axis, not where the element tapped into
+    // it puts its own connector: it places none.
     let placed: std::collections::BTreeSet<(u32, u32)> = entities
         .iter()
         .filter_map(|entity| match entity {
             entities::IfcEntity::Port {
+                element,
                 id,
                 index,
                 location_feet: Some(_),
                 ..
-            } => Some((*id, *index)),
+            } if !(*index >= 2
+                && matches!(
+                    entities.get(*element),
+                    Some(entities::IfcEntity::BuildingElement { ifc_type, .. })
+                        if ifc_type == "IFCDUCTSEGMENT"
+                )) =>
+            {
+                Some((*id, *index))
+            }
             _ => None,
         })
         .collect();
@@ -2542,16 +3351,81 @@ fn attach_family_instance_ports(
                 flow_direction: port.flow_direction.map(str::to_string),
                 location_feet: place.map(|(point, _)| point),
                 direction: place.map(|(_, axis)| axis),
+                system_type: port
+                    .system_type
+                    .and_then(crate::native_connectors::distribution_system_of)
+                    .map(str::to_string),
             });
         }
     }
     apply_partner_directions(entities);
+    apply_partner_systems(entities);
+}
+
+/// A duct or pipe port whose own system is not read (a family instance
+/// whose record the native path does not decode, on 2015 to 2022) takes the
+/// system of the port joined to it (RE-371): every one of the 2,634 joins of
+/// Revit's export of Snowdon Towers HVAC joins two ports of the same
+/// `SystemType`.
+fn apply_partner_systems(entities: &mut [entities::IfcEntity]) {
+    let mut systems: std::collections::BTreeMap<(u32, u32), String> =
+        std::collections::BTreeMap::new();
+    for entity in entities.iter() {
+        if let entities::IfcEntity::Port {
+            id,
+            index,
+            system_type: Some(system),
+            ..
+        } = entity
+        {
+            systems.insert((*id, *index), system.clone());
+        }
+    }
+    let mut taken: std::collections::BTreeMap<(u32, u32), String> =
+        std::collections::BTreeMap::new();
+    for entity in entities.iter() {
+        if let entities::IfcEntity::PortConnection {
+            a_id,
+            a_index,
+            b_id,
+            b_index,
+            ..
+        } = entity
+        {
+            for (own, other) in [
+                ((*a_id, *a_index), (*b_id, *b_index)),
+                ((*b_id, *b_index), (*a_id, *a_index)),
+            ] {
+                if let (false, Some(system)) = (systems.contains_key(&own), systems.get(&other)) {
+                    taken.entry(own).or_insert_with(|| system.clone());
+                }
+            }
+        }
+    }
+    for entity in entities.iter_mut() {
+        if let entities::IfcEntity::Port {
+            id,
+            index,
+            predefined_type,
+            system_type: system_type @ None,
+            ..
+        } = entity
+        {
+            if matches!(predefined_type.as_deref(), Some("DUCT" | "PIPE")) {
+                if let Some(system) = taken.get(&(*id, *index)) {
+                    *system_type = Some(system.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Releases a family instance's unjoined ports are placed on (#869): 2025,
 /// the RE1 models', and 2024, the BIM4LCA office's, where all 43 such ports
-/// are within 0.01 ft of Revit's with its axis.
-const PORT_PLACEMENT_REVIT_VERSIONS: &[u32] = &[2024, 2025];
+/// are within 0.01 ft of Revit's with its axis. 2026 and 2027 (RE-346)
+/// write 2025's records, and Autodesk's samples saved by them place every
+/// port as their 2025 saves do.
+const PORT_PLACEMENT_REVIT_VERSIONS: &[u32] = &[2024, 2025, 2026, 2027];
 
 /// A duct, pipe or fitting connector that is bidirectional, joined to one
 /// with a direction, takes the opposite direction (RE-212). revit-ifc writes
@@ -2609,13 +3483,21 @@ fn apply_partner_directions(entities: &mut [entities::IfcEntity]) {
             index,
             predefined_type,
             flow_direction,
+            system_type,
             ..
         } = entity
         else {
             continue;
         };
+        // An Exhaust Air connector stays SOURCEANDSINK (RE-371).
+        // A connector whose direction is not read is treated as bidirectional
+        // on every release (RE-371). On the samples measured only a file of
+        // 2015 to 2022 has one, a family instance whose record the native
+        // path does not decode; no sample of 2024 or later has a port with no
+        // direction.
         if !matches!(predefined_type.as_deref(), Some("DUCT" | "PIPE"))
-            || flow_direction.as_deref() != Some("SOURCEANDSINK")
+            || !matches!(flow_direction.as_deref(), Some("SOURCEANDSINK") | None)
+            || system_type.as_deref() == Some("EXHAUST")
         {
             continue;
         }
@@ -2786,7 +3668,15 @@ fn record_base_elevation_feet(entity: &entities::IfcEntity) -> Option<f64> {
     // the two plan ends of the run, and on the recorded edge no
     // column cut moves the box's `z` at either end — all 256 agree
     // with Revit's own world `z` exactly — so the elevation this
-    // reads is the same byte in every case.
+    // reads is the same byte in every case. So is a beam drawn as its record
+    // box along its line (RE-328): it is still placed at the record box's
+    // plan centre and base, so `location_feet` is that base exactly as for
+    // the record box it replaces. It is listed so that these beams bind by
+    // their base as they did before that body; leaving it out would change
+    // a written value (their storey binding), listing it changes none. A
+    // column or beam drawn as its type's I or hollow section is the same: the
+    // section replaces the record box's footprint and must fit it, and the
+    // element stays at the box's plan centre and base (#1947).
     let from_record = property_set.as_ref().is_some_and(|set| {
         set.properties.iter().any(|property| {
             property.name == "BodySource"
@@ -2794,9 +3684,12 @@ fn record_base_elevation_feet(entity: &entities::IfcEntity) -> Option<f64> {
                     &property.value,
                     entities::PropertyValue::Text(text)
                         if text == RECORD_BBOX_BODY_SOURCE
+                            || text == export_content::BEAM_BOX_BODY_SOURCE
                             || text == crate::element_record_wall_joins::WALL_BODY_JOIN_TRIMMED
                             || text == crate::element_record_column_cuts::COLUMN_BODY_JOIN_CUT
                             || text == crate::element_record_beam_cuts::BEAM_BODY_COLUMN_CUT
+                            || text == export_content::COLUMN_I_SECTION_BODY_SOURCE
+                            || text == export_content::COLUMN_HOLLOW_SECTION_BODY_SOURCE
                 )
         })
     });
@@ -2825,42 +3718,69 @@ fn record_base_elevation_feet(entity: &entities::IfcEntity) -> Option<f64> {
 /// read out of a parameter block whose owner slot carries the Level's
 /// own `ElementId`, so nothing is joined by rank. See
 /// `reports/element-framing/RE-24-level-records.md`.
+///
+/// Returns whether Levels were recovered. The storeys it then leaves are the
+/// file's, none at all where no Level is a building story (#1842).
 fn apply_partition_level_storeys(
     rf: &mut crate::RevitFile,
     revit_version: u32,
     entities: &mut [entities::IfcEntity],
     building_storeys: &mut Vec<Storey>,
     level_storey_bind: &mut crate::level_bind::LevelStoreyBind,
-) {
+    storey_properties: &mut std::collections::BTreeMap<usize, entities::StoreyProperties>,
+) -> bool {
     let Ok(levels) = crate::partition_level_records::recover_partition_levels(rf, revit_version)
     else {
-        return;
+        return false;
     };
     if levels.is_empty() {
-        return;
+        return false;
     }
     for entity in entities.iter_mut() {
         if let entities::IfcEntity::BuildingElement { storey_index, .. } = entity {
             *storey_index = None;
         }
     }
-    // RE-118: only a building story is a storey of Revit's export; a Level
-    // that is not binds no element, which the later rules place.
-    *building_storeys = levels
-        .into_iter()
-        .filter(|level| level.building_story != Some(false))
-        .enumerate()
-        .map(|(index, level)| {
-            // The Level's own ElementId is what a building element's
-            // record names (#219, RE-27), so the storey it became is
-            // reachable by id rather than by rank or elevation.
-            level_storey_bind.record_level(Some(level.element_id), index);
-            Storey {
-                name: level.name,
-                elevation_feet: level.elevation_feet,
+    // RE-118: only a building story is a storey of Revit's export. Revit's
+    // exporter walks the Levels by elevation, ties by ElementId, as
+    // `recover_partition_levels` returns them. It gives a Level that is not a
+    // building story the nearest building story below it. One below every
+    // building story gets none, and its elements are contained in the
+    // building (revit-ifc, CLEANROOM.md source 5:
+    // `Exporter.BeginDocumentExportCommon`, `LevelUtil.FindAllLevels`; #1842).
+    let mut level_ids = Vec::new();
+    let mut storeys = Vec::new();
+    let mut below: Option<usize> = None;
+    for level in levels {
+        if level.building_story == Some(false) {
+            if let Some(index) = below {
+                level_storey_bind.record_level(Some(level.element_id), index);
             }
-        })
-        .collect();
+            continue;
+        }
+        // The Level's own ElementId is what a building element's record
+        // names (#219, RE-27), so the storey it became is reachable by id
+        // rather than by rank or elevation.
+        let index = storeys.len();
+        level_storey_bind.record_level(Some(level.element_id), index);
+        level_ids.push((index, level.element_id));
+        storeys.push(Storey {
+            name: level.name,
+            elevation_feet: level.elevation_feet,
+        });
+        below = Some(index);
+    }
+    *building_storeys = storeys;
+    // W7, RE-275: what each Level's own record gives its storey.
+    *storey_properties = storey_properties::read(rf, &level_ids);
+    // The storeys' read is the export's last native extraction: a Revit 2015
+    // to 2023 file's named parameters made the first (#1237). The definition
+    // pass they shared is dropped so the rest of the export does not hold it.
+    // The project's display units come from that pass too, so they are read,
+    // and memoised, before it goes; read after, they walk the file again (#1816).
+    rf.project_units();
+    rf.forget_native_definitions();
+    true
 }
 
 /// Value of [`STOREY_BIND_SOURCE_PROPERTY`] for the #219 join.
@@ -2921,6 +3841,59 @@ fn apply_record_level_reference_storeys(
     }
 }
 
+/// How many exported elements, parts of an aggregate left out, reached
+/// their storey by each join, for the storey warning.
+#[derive(Debug, Default)]
+struct StoreyBindCounts {
+    /// Through the Level ElementId the record names (#219, RE-27).
+    level_reference: usize,
+    /// Through a measured base or top elevation (#213, #212).
+    elevation: usize,
+    /// In a storey with no `StoreyBindSource`.
+    other: usize,
+    /// In no storey: contained in the building.
+    unbound: usize,
+}
+
+impl StoreyBindCounts {
+    /// The warning's clause on the elements. It names every join that
+    /// placed at least one element and says "all" where one placed them
+    /// all, so a count of zero is never described.
+    fn sentence(&self) -> String {
+        const LEVEL_REFERENCE: &str = "reached their storey through the Level ElementId their \
+             own element record names (#219, RE-27; the base constraint where it names two, RE-59)";
+        let total = self.level_reference + self.elevation + self.other + self.unbound;
+        if self.level_reference == total {
+            return format!("all {total} element(s) {LEVEL_REFERENCE}.");
+        }
+        let mut clauses = vec![format!(
+            "{} of the {total} element(s) {LEVEL_REFERENCE}",
+            self.level_reference
+        )];
+        if self.elevation > 0 {
+            clauses.push(format!(
+                "{} through a measured elevation match (#213)",
+                self.elevation
+            ));
+        }
+        if self.other > 0 {
+            clauses.push(format!("{} through another rule", self.other));
+        }
+        if self.unbound > 0 {
+            clauses.push(format!(
+                "{} reached no storey and are contained in the building",
+                self.unbound
+            ));
+        }
+        let last = clauses.pop().unwrap_or_default();
+        match clauses.len() {
+            0 => format!("{last}."),
+            1 => format!("{} and {last}.", clauses[0]),
+            _ => format!("{}, and {last}.", clauses.join(", ")),
+        }
+    }
+}
+
 /// How an emitted element reached its storey, when it reached one.
 fn storey_bind_source(entity: &entities::IfcEntity) -> Option<&str> {
     let entities::IfcEntity::BuildingElement { property_set, .. } = entity else {
@@ -2973,7 +3946,9 @@ fn record_level_element_id(entity: &entities::IfcEntity) -> Option<u32> {
 ///   current corpora means every Level row defaulted to 0.0) and at
 ///   least `crate::element_record_storeys::MIN_DISTINCT_ELEVATIONS`
 ///   distinct elevations were measured. A file whose ArcWall trailers
-///   already gave real elevations keeps them.
+///   already gave real elevations keeps them, and so does a file whose
+///   recovered Levels include no building story (`no_building_story`): it
+///   has no storey, as Revit's export of it has none (#1842).
 /// - Binding is an exact elevation match, and an element whose base
 ///   matches no storey — or matches more than one — keeps
 ///   `storey_index: None` and falls to the writer's default container.
@@ -2985,6 +3960,8 @@ fn record_level_element_id(entity: &entities::IfcEntity) -> Option<u32> {
 fn apply_element_record_storeys(
     entities: &mut [entities::IfcEntity],
     building_storeys: &mut Vec<Storey>,
+    storey_properties: &mut std::collections::BTreeMap<usize, entities::StoreyProperties>,
+    no_building_story: bool,
 ) {
     use crate::element_record_storeys as records;
 
@@ -2997,7 +3974,7 @@ fn apply_element_record_storeys(
         return;
     }
 
-    if records::storeys_lack_elevation_evidence(building_storeys) {
+    if !no_building_story && records::storeys_lack_elevation_evidence(building_storeys) {
         let level_names: Vec<String> = building_storeys
             .iter()
             .map(|storey| storey.name.clone())
@@ -3014,6 +3991,9 @@ fn apply_element_record_storeys(
                 *storey_index = None;
             }
         }
+        // A Level's type name belongs to the storey that Level became, by
+        // index; none of the replacement list's storeys is that Level.
+        storey_properties.clear();
         *building_storeys = recovery.storeys;
     }
 
@@ -3163,81 +4143,74 @@ fn arcwall_geometry_from_record(
 #[derive(Debug, Default)]
 struct RecoveredProjectUnits {
     assignments: Vec<entities::UnitAssignment>,
+    /// The display units of the six specs the IFC assigns a unit to that
+    /// no IFC unit is known for.
     unknown_identifiers: Vec<String>,
+    /// The display unit of every spec the project lists (RE-445).
+    display_units: std::collections::BTreeMap<String, String>,
+    /// Why the project's `UnitsElem` was not read, where it was not.
+    read_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct UnitCandidate {
-    identifier: String,
-    count: usize,
-    mapping: String,
-}
+/// The spec whose display unit each IFC unit type takes (RE-445). Mass is
+/// the structural spec, the one Revit's Project Units list under Common
+/// beside length, area, volume, angle and time.
+const IFC_UNIT_SPECS: [(entities::IfcUnitType, &str); 6] = [
+    (entities::IfcUnitType::Length, "autodesk.spec.aec:length"),
+    (entities::IfcUnitType::Area, "autodesk.spec.aec:area"),
+    (entities::IfcUnitType::Volume, "autodesk.spec.aec:volume"),
+    (entities::IfcUnitType::PlaneAngle, "autodesk.spec.aec:angle"),
+    (
+        entities::IfcUnitType::Mass,
+        "autodesk.spec.aec.structural:mass",
+    ),
+    (entities::IfcUnitType::Time, "autodesk.spec.aec:time"),
+];
 
+/// The project's display units, from its `UnitsElem` (RE-445): each IFC
+/// unit type takes the unit of its spec. Values are still written in SI
+/// units, as the IFC's unit assignment declares them; these describe the
+/// source model.
 fn recover_project_units(rf: &mut crate::RevitFile) -> RecoveredProjectUnits {
-    // `Global/Latest` includes Forge vocabulary tables in newer files;
-    // those are catalog entries, not project-selected display units.
-    // The observed project unit/spec records live in `Partitions/NN`.
-    let records = rf.partition_string_records().unwrap_or_default();
-    recover_project_units_from_identifiers(records.iter().map(|record| record.value.as_str()))
+    match rf.project_units().as_ref() {
+        Ok(Some(units)) => recovered_from_display_units(units),
+        Ok(None) => RecoveredProjectUnits::default(),
+        Err(error) => RecoveredProjectUnits {
+            read_error: Some(error.clone()),
+            ..RecoveredProjectUnits::default()
+        },
+    }
 }
 
-fn recover_project_units_from_identifiers<I, S>(identifiers: I) -> RecoveredProjectUnits
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for identifier in identifiers {
-        let value = identifier.as_ref().trim();
-        if value.starts_with("autodesk.unit.") {
-            *counts.entry(value.to_string()).or_insert(0) += 1;
-        }
-    }
-
-    let mut per_type = std::collections::HashMap::<entities::IfcUnitType, UnitCandidate>::new();
+fn recovered_from_display_units(
+    units: &crate::native_project_units::ProjectUnits,
+) -> RecoveredProjectUnits {
+    let mut assignments = Vec::new();
     let mut unknown_identifiers = Vec::new();
-    for (identifier, count) in counts {
-        let forge_unit = entities::ForgeUnit::from_forge_identifier(&identifier);
-        let Some(emission) = forge_unit.ifc_emission() else {
-            unknown_identifiers.push(identifier);
+    for (unit_type, spec) in IFC_UNIT_SPECS {
+        let Some(display) = units.unit_of(spec) else {
             continue;
         };
-        let unit_type = unit_type_for_emission(&emission);
-        let candidate = UnitCandidate {
-            identifier,
-            count,
-            mapping: ifc_mapping_label(&emission),
-        };
-        match per_type.get(&unit_type) {
-            Some(current)
-                if current.count > candidate.count
-                    || (current.count == candidate.count
-                        && current.identifier <= candidate.identifier) => {}
-            _ => {
-                per_type.insert(unit_type, candidate);
-            }
+        let emission = entities::ForgeUnit::from_forge_identifier(&display.unit)
+            .ifc_emission()
+            .filter(|emission| unit_type_for_emission(emission) == unit_type);
+        match emission {
+            Some(emission) => assignments.push(entities::UnitAssignment {
+                forge_identifier: display.unit.clone(),
+                ifc_mapping: Some(ifc_mapping_label(&emission)),
+            }),
+            None => unknown_identifiers.push(display.unit.clone()),
         }
     }
-
-    let assignments = [
-        entities::IfcUnitType::Length,
-        entities::IfcUnitType::Area,
-        entities::IfcUnitType::Volume,
-        entities::IfcUnitType::PlaneAngle,
-        entities::IfcUnitType::Mass,
-        entities::IfcUnitType::Time,
-    ]
-    .into_iter()
-    .filter_map(|unit_type| per_type.remove(&unit_type))
-    .map(|candidate| entities::UnitAssignment {
-        forge_identifier: candidate.identifier,
-        ifc_mapping: Some(candidate.mapping),
-    })
-    .collect();
-
     RecoveredProjectUnits {
         assignments,
         unknown_identifiers,
+        display_units: units
+            .specs
+            .iter()
+            .map(|(spec, display)| (spec.clone(), display.unit.clone()))
+            .collect(),
+        read_error: None,
     }
 }
 
@@ -3273,8 +4246,8 @@ fn ifc_mapping_label(emission: &entities::IfcUnitEmission) -> String {
 /// What the production walker's elements give beside their entities: each
 /// layered element's layers (RE-53), the materials each element's type
 /// draws in (RE-82), and the layers of walls their data does not place
-/// (RE-88), all by ElementId, and the pipe inverts worked out in model
-/// height (RE-157), by entity index.
+/// (RE-88), all by ElementId, and the pipe inverts worked out (RE-157), by
+/// entity index.
 type WalkerElementData = (
     std::collections::BTreeMap<u32, ElementLayers>,
     std::collections::BTreeMap<u32, Vec<String>>,
@@ -3284,6 +4257,14 @@ type WalkerElementData = (
     std::collections::BTreeMap<u32, bool>,
     Vec<usize>,
     std::collections::BTreeMap<usize, Vec<usize>>,
+    std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<entities::PropertySet>>>,
+    std::collections::BTreeMap<usize, Vec<entities::Property>>,
+    std::collections::BTreeMap<String, usize>,
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeMap<usize, f64>,
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<u32>,
 );
 
 fn append_production_walker_elements(
@@ -3325,9 +4306,35 @@ fn append_production_walker_elements(
             append.element_flips,
             append.computed_inverts,
             append.body_pieces,
+            append.type_entity_sets,
+            append.record_handoffs,
+            append.port_joins_left_out,
+            append.container_ramps,
+            append.ramp_flight_widths,
+            append.framing_members,
+            append.sketched_runs,
+            append.stairs_without_flights,
         ));
     }
-    Ok(Default::default())
+    // Rust implements Default for tuples of up to 12 elements; this one has 16.
+    Ok((
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    ))
 }
 
 fn append_diagnostic_walker_proxy_candidates(
@@ -3565,6 +4572,18 @@ pub fn build_export_diagnostics_with_limits(
     mode: ExportDiagnosticsMode,
     walker_limits: crate::walker::WalkerLimits,
 ) -> ExportDiagnostics {
+    build_export_diagnostics_and_decisions(rf, model, mode, walker_limits).0
+}
+
+/// [`build_export_diagnostics_with_limits`], also giving every decision the
+/// `skipped` section is counted from (#1326), none dropped.
+pub(crate) fn build_export_diagnostics_and_decisions(
+    rf: &mut crate::RevitFile,
+    model: &IfcModel,
+    mode: ExportDiagnosticsMode,
+    walker_limits: crate::walker::WalkerLimits,
+) -> (ExportDiagnostics, Vec<export_decisions::ExportDecision>) {
+    use export_decisions::{DecisionStage, ExportDecision};
     let bfi = rf.basic_file_info().ok();
     let layout = rf.layout_release().ok();
     let part = rf.part_atom().ok();
@@ -3574,7 +4593,7 @@ pub fn build_export_diagnostics_with_limits(
     let diagnostic_proxy_elements = count_diagnostic_proxy_elements(model);
     let arcwall_records = count_arcwall_records(model);
     let candidate_class_counts = diagnostic_candidate_class_counts(&diagnostic_candidates);
-    let walker_stats = production_walker_stats(rf, walker_limits);
+    let mut walker_stats = production_walker_stats(rf, walker_limits);
     let production_class_counts = walker_stats.class_counts.clone();
     // Match Python `decoded_elements()` / `element_counts()["total"]`:
     // count every production `iter_elements` hit (Levels/Materials
@@ -3582,16 +4601,35 @@ pub fn build_export_diagnostics_with_limits(
     let production_walker_elements: usize = production_class_counts.values().copied().sum();
 
     let mut skipped = Vec::new();
-    if walker_stats.elements_below_min_confidence > 0 {
-        skipped.push(SkippedExportItem {
-            reason: "below_min_element_confidence".into(),
-            count: walker_stats.elements_below_min_confidence,
-            classes: std::collections::BTreeMap::new(),
-            sample_names: Vec::new(),
-        });
+    let mut decisions: Vec<ExportDecision> = Vec::new();
+    // The ElementIds below the minimum confidence, which the stage report of a
+    // Revit 2008 to 2023 file sets against the elements it handed to the export.
+    let below_min_ids: std::collections::BTreeSet<u32> = if rf.element_record_stages().is_some() {
+        walker_stats
+            .below_min_confidence
+            .iter()
+            .filter_map(|element| element.element_id)
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let below_min = left_out_decisions(
+        "below_min_element_confidence",
+        None,
+        std::mem::take(&mut walker_stats.below_min_confidence),
+    );
+    if let Some(item) = counted_item(
+        "below_min_element_confidence",
+        None,
+        &below_min,
+        ClassesBy::Nothing,
+    ) {
+        skipped.push(item);
     }
+    decisions.extend(below_min);
     if mode == ExportDiagnosticsMode::Default && !diagnostic_candidates.candidates.is_empty() {
         skipped.push(SkippedExportItem {
+            phase: None,
             reason: "low_confidence_schema_scan_candidate".into(),
             count: diagnostic_candidates.candidates.len(),
             classes: candidate_class_counts.clone(),
@@ -3602,9 +4640,21 @@ pub fn build_export_diagnostics_with_limits(
                 .map(diagnostic_candidate_display_name)
                 .collect(),
         });
+        decisions.extend(diagnostic_candidates.candidates.iter().map(|candidate| {
+            let mut decision = ExportDecision::new(
+                DecisionStage::ElementSkipped,
+                "low_confidence_schema_scan_candidate",
+            );
+            decision.element_id = candidate.decoded.id;
+            decision.class = Some(candidate.decoded.class.clone());
+            decision.stream = Some(crate::streams::GLOBAL_LATEST.to_string());
+            decision.offset = Some(candidate.decoded.byte_range.start);
+            decision
+        }));
     }
-    let geometry_gaps = geometry_gap_skipped_items(model);
+    let (geometry_gaps, gap_decisions) = geometry_gap_skipped_items(model);
     skipped.extend(geometry_gaps.iter().cloned());
+    decisions.extend(gap_decisions);
     // RE-30: element frames of a recovered category that carry no
     // attributable ElementId are rejected by the fail-closed decode, so a
     // file made mostly of them exports a fraction of its model while
@@ -3614,14 +4664,40 @@ pub fn build_export_diagnostics_with_limits(
             crate::partition_element_records::scan_unattributed_frames(rf, version).ok()
         })
         .unwrap_or_default();
-    let unattributed_total: usize = unattributed_frames.values().sum();
-    if unattributed_total > 0 {
-        skipped.push(SkippedExportItem {
-            reason: "element_record_without_element_id".into(),
-            count: unattributed_total,
-            classes: unattributed_frames,
-            sample_names: Vec::new(),
-        });
+    let unattributed_total = unattributed_frames.len();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_without_element_id",
+        None,
+        unattributed_frames,
+        ClassesBy::Class,
+    );
+    // #1389: on a Revit 2008 to 2023 file the layout above is not read, and
+    // the counts of what became of each frame at its markers are the ones the
+    // recovery of its records made as it decided.
+    // A placeholder export writes none of what was decoded, so it has no
+    // report. Every other export of a file of this layout has one, even when
+    // each count is zero: that is what says where the records stopped. A family
+    // reads its elements from `Global/Latest`, and `rvt-ifc` prints no line for
+    // one (the file name tells; the streams do not, as a synthetic project
+    // carries a `PartAtom` stream too).
+    let element_record_stages = match rf.element_record_stages() {
+        Some(stages) if mode != ExportDiagnosticsMode::Placeholder => Some(
+            element_record_stages::ElementRecordStages::build(stages, model, &below_min_ids),
+        ),
+        _ => None,
+    };
+    if let Some(report) = &element_record_stages {
+        skipped.extend(report.skipped_item());
+        // The frames themselves are listed only for the log of decisions.
+        if rf.recording_frame_decisions() {
+            if let Some(stages) = rf.element_record_stages() {
+                decisions.extend(element_record_stages::frame_stopped_decisions(
+                    &stages.stopped,
+                ));
+            }
+        }
     }
     // #309: placed instances with no 3D body are left out by design, as
     // Revit's own export leaves them out. They are not missing, so they
@@ -3631,15 +4707,30 @@ pub fn build_export_diagnostics_with_limits(
             crate::partition_element_records::scan_volumeless_instances(rf, version).ok()
         })
         .unwrap_or_default();
-    let volumeless_total: usize = volumeless.values().sum();
-    if volumeless_total > 0 {
-        skipped.push(SkippedExportItem {
-            reason: "element_record_without_volume".into(),
-            count: volumeless_total,
-            classes: volumeless,
-            sample_names: Vec::new(),
-        });
-    }
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_without_volume",
+        None,
+        volumeless,
+        ClassesBy::Class,
+    );
+    // RE-345: a shaft opening is cut from the floors, ceilings and roofs it
+    // passes through on Revit 2024 only. On a later release those stay whole,
+    // so the shafts are counted, to say what the export left out. They are
+    // not elements of the IFC, so they do not count toward
+    // `unexported_element_records`.
+    let shafts_not_cut = layout
+        .and_then(|version| crate::partition_element_records::scan_shafts_not_cut(rf, version).ok())
+        .unwrap_or_default();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "shaft_opening_not_cut",
+        None,
+        shafts_not_cut,
+        ClassesBy::Class,
+    );
     // #319: elements in a non-primary design option are left out as
     // Revit's own export leaves them out. They are not missing either.
     let non_primary = layout
@@ -3647,14 +4738,59 @@ pub fn build_export_diagnostics_with_limits(
             crate::partition_design_options::scan_non_primary_option_instances(rf, version).ok()
         })
         .unwrap_or_default();
-    let non_primary_total: usize = non_primary.values().sum();
-    if non_primary_total > 0 {
-        skipped.push(SkippedExportItem {
-            reason: "element_record_in_non_primary_design_option".into(),
-            count: non_primary_total,
-            classes: non_primary,
-            sample_names: Vec::new(),
-        });
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_in_non_primary_design_option",
+        None,
+        non_primary,
+        ClassesBy::Class,
+    );
+    // #328: elements that do not exist in the export phase (the project's
+    // last, or the one `--phase` names) are left out as Revit's own export
+    // leaves them out (RE-184). A room is left out by its own phase, and
+    // counted by the phase it sits in (RE-326).
+    let phase_excluded = layout
+        .and_then(|version| crate::native_phases::scan_phase_excluded_instances(rf, version).ok())
+        .unwrap_or_default();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_not_in_export_phase",
+        None,
+        phase_excluded.elements,
+        ClassesBy::Class,
+    );
+    // #1359: the rooms of the fallback phase, which the last phase's lack of
+    // rooms brought in. The handle says so, as `rvt-schedule` and the Python
+    // warnings do, and the scan above counts nothing for it, so a scan that
+    // failed leaves this as it was.
+    let room_phase_fallback = rf.room_phase_fallback().map(|phase| {
+        let filter = rf.memoised_phase_filter();
+        RoomPhaseFallback {
+            phase: filter.phase_label(phase.id),
+            rooms: filter.room_fallback_rooms,
+        }
+    });
+    if !phase_excluded.rooms.is_empty() {
+        let phases = rf.memoised_phase_filter();
+        let mut rooms_by_phase: std::collections::BTreeMap<
+            i64,
+            Vec<crate::partition_element_records::LeftOutElement>,
+        > = std::collections::BTreeMap::new();
+        for (phase, room) in &phase_excluded.rooms {
+            rooms_by_phase.entry(*phase).or_default().push(room.clone());
+        }
+        for (phase, rooms) in rooms_by_phase {
+            record_left_out(
+                &mut skipped,
+                &mut decisions,
+                "room_not_in_export_phase",
+                Some(phases.phase_label(phase)),
+                rooms,
+                ClassesBy::Class,
+            );
+        }
     }
     // #309: empty curtain panels are left out as Revit's own export leaves
     // them out, recognised by their family's name. A type of theirs with a
@@ -3664,20 +4800,139 @@ pub fn build_export_diagnostics_with_limits(
             crate::partition_schema_mvp::scan_empty_curtain_panels(rf, version).ok()
         })
         .unwrap_or_default();
-    if empty_panels.count > 0 {
-        skipped.push(SkippedExportItem {
-            reason: "element_record_empty_curtain_panel".into(),
-            count: empty_panels.count,
-            classes: std::collections::BTreeMap::from([(
-                "CurtainWallPanel".to_string(),
-                empty_panels.count,
-            )]),
-            sample_names: Vec::new(),
-        });
-    }
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_empty_curtain_panel",
+        None,
+        empty_panels.panels,
+        ClassesBy::Class,
+    );
+    // RE-324: on Revit 2015 to 2023 an Area is written only where its region
+    // and body are proven. The others are not written, and not claimed to be
+    // left out by Revit's export: its exporter drops an Area with no
+    // enclosed boundary and rvt-rs does not read whether one encloses an area.
+    let unwritten_areas: Vec<crate::partition_element_records::LeftOutElement> =
+        rf.unwritten_areas().values().flatten().cloned().collect();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "area_without_proven_body",
+        None,
+        unwritten_areas,
+        ClassesBy::Detail,
+    );
 
     let recovered_units = recover_project_units(rf);
     let mut warnings = diagnostic_candidates.warnings;
+    // RE-333: a declared chain record whose entry block does not read is not
+    // seen, an Area among them with it.
+    let dropped_chain_entries = rf.dropped_chain_entries();
+    if dropped_chain_entries > 0 {
+        warnings.push(format!(
+            "{dropped_chain_entries} declared chain record(s), counted by ElementId, of this Revit 2024 or later file have an entry block that does not read in some partition (it does not fit the record, or an entry's second word is not -1); an Area among them is not seen, and an area boundary line among them is not among the lines an Area is checked against (RE-333)."
+        ));
+    }
+    // #328: a failed read of the project's phases leaves the filter empty, so
+    // every element is written, including any that Revit's export leaves out
+    // for its phase.
+    if let Some(error) = &rf.memoised_phase_filter().read_error {
+        warnings.push(format!(
+            "The project's phases could not be read ({error}); elements that do not exist in the export phase are written (#328, RE-184)."
+        ));
+    }
+    // #1247: a door or window whose type's record was not read is written as
+    // a door or window, not as its opening alone, which it may be.
+    let unread_type_doors_windows = rf.unread_type_doors_windows().len();
+    if unread_type_doors_windows > 0 && mode != ExportDiagnosticsMode::Placeholder {
+        warnings.push(format!(
+            "{unread_type_doors_windows} door(s) and window(s) are written as doors and windows \
+             though nothing read tells whether their type draws geometry: its parameter block \
+             holds no geometry map, and its native record was not read. One that is a cased \
+             opening in Revit is its opening alone in Revit's export (#1247)."
+        ));
+    }
+    // RE-354: a type whose family type table entries for a Fire Rating or a
+    // Manufacturer disagree gets neither copy.
+    let disagreeing_type_texts = rf.disagreeing_type_texts().len();
+    if disagreeing_type_texts > 0 && mode != ExportDiagnosticsMode::Placeholder {
+        warnings.push(format!(
+            "{disagreeing_type_texts} type text parameter(s) (Fire Rating or Manufacturer) are left \
+             out because the copies of a family type table's entry, or an entry and the id-first \
+             form, give different values (RE-354)."
+        ));
+    }
+    // RE-312: a family instance written as a space whose family draws no
+    // model form has no 3D body, and is left out as Revit's own export leaves
+    // it out. A check that could not run keeps every instance.
+    let bodiless_spaces: Vec<crate::partition_element_records::LeftOutElement> = rf
+        .bodiless_family_spaces()
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_family_space_without_body",
+        None,
+        bodiless_spaces,
+        ClassesBy::Class,
+    );
+    if let Some((checked, error)) = rf.bodiless_family_space_error() {
+        warnings.push(format!(
+            "{checked} family instance(s) written as spaces could not be checked for a 3D body \
+             ({error}); they are written, though Revit's export leaves out one whose family draws \
+             no model form (RE-312)."
+        ));
+    }
+    // RE-363: a plumbing fixture whose type draws nothing visible has no body
+    // for Revit's exporter to write. A check that could not run keeps them all.
+    let invisible_types: Vec<crate::partition_element_records::LeftOutElement> = rf
+        .invisible_type_instances()
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_family_type_draws_nothing",
+        None,
+        invisible_types,
+        ClassesBy::Class,
+    );
+    if let Some((checked, error)) = rf.invisible_type_error() {
+        warnings.push(format!(
+            "{checked} plumbing fixture type(s) could not be checked for visible geometry \
+             ({error}); their instances are written, though Revit's export leaves out one whose \
+             type draws nothing visible (RE-363)."
+        ));
+    }
+    // #1975: a curtain panel that is the host panel of another curtain wall's
+    // grid is left out as Revit's own export leaves it out. A check that could
+    // not run keeps every panel.
+    let host_panels: Vec<crate::partition_element_records::LeftOutElement> = rf
+        .host_panel_instances()
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    record_left_out(
+        &mut skipped,
+        &mut decisions,
+        "element_record_curtain_host_panel",
+        None,
+        host_panels,
+        ClassesBy::Class,
+    );
+    if let Some((checked, error)) = rf.host_panel_error() {
+        warnings.push(format!(
+            "{checked} curtain panel(s) could not be checked for being the host panel of another \
+             curtain wall ({error}); they are written, though Revit's export leaves a host panel \
+             out (#1975)."
+        ));
+    }
     if !empty_panels.types_with_material.is_empty() {
         warnings.push(format!(
             "{} empty curtain panel type(s) carry a material, which an empty panel should not: {:?}",
@@ -3688,14 +4943,8 @@ pub fn build_export_diagnostics_with_limits(
     // Surface ArcWall partition-scan limit hits so crafted large
     // Partitions/* streams are visible in the diagnostics sidecar.
     if let Some(version) = layout {
-        if let Ok(scan) = crate::partition_arc_walls::scan_partition_arc_walls_with_limits(
-            rf,
-            version,
-            walker_limits,
-        ) {
-            if let Some(hit) = scan.limit_hit {
-                warnings.push(format!("{}: {}", hit.code(), hit.message()));
-            }
+        if let Some(hit) = rf.memoised_arc_wall_scan(version, walker_limits).limit_hit {
+            warnings.push(format!("{}: {}", hit.code(), hit.message()));
         }
     }
     if exported.building_elements == 0 {
@@ -3704,7 +4953,50 @@ pub fn build_export_diagnostics_with_limits(
         layout.filter(|&version| crate::partition_element_records_2023::is_32bit_release(version))
     {
         // RE-81, RE-102, RE-107, RE-109, RE-111 to RE-115, RE-180: what a
-        // 2015 to 2023 export carries, and what it does not (RE-181).
+        // 2008 to 2023 export carries, and what it does not (RE-181). Design
+        // options are applied on 2016 to 2023 (RE-315), the export phase on
+        // 2015 to 2023 (RE-372).
+        let filters = if crate::partition_element_records_2023::applies_export_filters(version) {
+            format!(
+                "The export phase and design options are applied for {version}: elements that \
+                 do not exist in the last phase or are in a non-primary design option are left \
+                 out."
+            )
+        } else if crate::partition_element_records_2023::applies_phase_filter(version) {
+            format!(
+                "The export phase is applied for {version}: elements that do not exist in the \
+                 last phase are left out. Design options are not (they are on 2016 to 2023): \
+                 an element in a non-primary design option is written."
+            )
+        } else {
+            format!(
+                "Neither the export phase nor design options are applied for {version} (the \
+                 phase is from 2015, design options from 2016): elements outside the last \
+                 phase or in a non-primary design option are written."
+            )
+        };
+        // RE-364: a wall at an angle can follow its line from 2015, but nothing on
+        // 2015 to 2020 marks a slanted one, and a wall along a model axis keeps its box.
+        let (walls, wall_gaps) =
+            if crate::partition_compound_structure::WALL_JOIN_32BIT_REVIT_VERSIONS
+                .contains(&version)
+            {
+                (
+                    if crate::partition_compound_structure::wall_orientation_has_word(version) {
+                        "a wall at an angle is drawn along its location line and joined by its \
+                         join lists where those are read, and any other wall keeps its record \
+                         box, cut back at its joins"
+                    } else {
+                        "a wall at an angle is drawn along its location line and joined by its \
+                         join lists where those are read and its record box closes on the \
+                         line's rectangle, and any other wall keeps its record box, cut back at \
+                         its joins"
+                    },
+                    "A wall's joined-wall lists, end steps, profile openings and `Length`",
+                )
+            } else {
+                ("walls keep their record box", "Wall joins and profiles")
+            };
         warnings.push(format!(
             "Revit {version}: elements come from their records with their ElementId, category and \
              bounding box, doors and windows with their host wall, rooms with their outline, \
@@ -3712,8 +5004,8 @@ pub fn build_export_diagnostics_with_limits(
              record names; family instances, walls, floors and roofs carry their family and \
              type names, and family instances their type's materials. Layers become \
              material layer sets where their materials are named, a layer that takes its \
-             category's material taking the object styles' one, and walls keep their record box. \
-             Wall joins and profiles, design options, parameters and \
+             category's material taking the object styles' one, and {walls}. \
+             {filters} {wall_gaps}, parameters and \
              \"Export to IFC As\" overrides are not read for {version}, and components \
              nested in doors and windows are left out."
         ));
@@ -3755,25 +5047,22 @@ pub fn build_export_diagnostics_with_limits(
         warnings
             .push("No Revit display units were recovered; the IFC declares the SI units its values are written in.".into());
     }
-    let mut unmapped_unit_values: Vec<_> = recovered_units
-        .unknown_identifiers
-        .iter()
-        .filter(|identifier| identifier.starts_with("autodesk.unit.unit:"))
-        .cloned()
-        .collect();
-    if !unmapped_unit_values.is_empty() {
-        let sample = {
-            unmapped_unit_values.truncate(8);
-            unmapped_unit_values
-        };
+    if let Some(error) = &recovered_units.read_error {
         warnings.push(format!(
-            "Unmapped Revit unit identifiers were preserved in diagnostics: {}",
-            sample.join(", ")
+            "The project's display units were not read: {error} (RE-445)."
+        ));
+    }
+    if !recovered_units.unknown_identifiers.is_empty() {
+        warnings.push(format!(
+            "Revit display units with no IFC unit were preserved in diagnostics: {}",
+            recovered_units.unknown_identifiers.join(", ")
         ));
     }
     if model.building_storeys.is_empty() {
         warnings.push(
-            "No Revit levels were recovered; STEP output uses the fallback spatial storey.".into(),
+            "No Revit levels were recovered: the IFC has no storey, and its elements are \
+             contained in the building (RE-124)."
+                .into(),
         );
     } else {
         let elevation_fallback = model
@@ -3782,21 +5071,47 @@ pub fn build_export_diagnostics_with_limits(
             .filter(|storey| storey.name.starts_with("Elevation "))
             .count();
         let named = model.building_storeys.len() - elevation_fallback;
-        // #219 / RE-27: how many elements reached their storey through
-        // the Level ElementId their record names, rather than through
-        // an inferred elevation match.
-        let level_reference_bound = model
+        // #219 / RE-27: how the elements reached their storey: through
+        // the Level ElementId their record names, through a measured
+        // elevation match, otherwise, or not at all. A part of an
+        // aggregate is placed through its whole and is not counted.
+        let parts: std::collections::HashSet<usize> = model
             .entities
             .iter()
-            .filter(|entity| storey_bind_source(entity) == Some(STOREY_BIND_RECORD_LEVEL_REFERENCE))
-            .count();
-        if named > 0 && level_reference_bound == 0 {
+            .filter_map(|entity| match entity {
+                entities::IfcEntity::Aggregate { parts, .. } => Some(parts.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut storey_binds = StoreyBindCounts::default();
+        for (index, entity) in model.entities.iter().enumerate() {
+            let entities::IfcEntity::BuildingElement { storey_index, .. } = entity else {
+                continue;
+            };
+            if parts.contains(&index) {
+                continue;
+            }
+            match (storey_index, storey_bind_source(entity)) {
+                (None, _) => storey_binds.unbound += 1,
+                (Some(_), Some(STOREY_BIND_RECORD_LEVEL_REFERENCE)) => {
+                    storey_binds.level_reference += 1
+                }
+                (
+                    Some(_),
+                    Some(STOREY_BIND_RECORD_ELEVATION | STOREY_BIND_RECORD_TOP_ELEVATION),
+                ) => storey_binds.elevation += 1,
+                (Some(_), _) => storey_binds.other += 1,
+            }
+        }
+        if named > 0 && storey_binds.level_reference == 0 {
             warnings.push(format!(
                 "{named} building storey name(s) came from partition Level-like strings (RE-15/#86 via PR #117); ElementId↔Level binding is still pending."
             ));
         } else if named > 0 {
             warnings.push(format!(
-                "{named} building storey name(s) came from partition Level records; {level_reference_bound} building element(s) reached their storey through the Level ElementId their own element record names (#219, RE-27; the base constraint where it names two, RE-59), the rest through a measured elevation match."
+                "{named} building storey name(s) came from partition Level records; {}",
+                storey_binds.sentence()
             ));
         }
         if elevation_fallback > 0 {
@@ -3860,7 +5175,7 @@ pub fn build_export_diagnostics_with_limits(
         warnings.insert(
             0,
             format!(
-                "{unattributed_total} model element record(s) in this file use an element-record layout whose ElementId this release cannot locate, so they are not exported and the model is incomplete (RE-30)."
+                "{unattributed_total} element record(s) in this file belong to ElementIds its element table does not declare, so they are not exported. On the one model compared with Revit's export of the same save, such records were elements deleted since the file's last Save As (#1838); if nothing was deleted, the model is likely incomplete (RE-30, RE-35)."
             ),
         );
     }
@@ -3955,8 +5270,11 @@ pub fn build_export_diagnostics_with_limits(
                 .map(|unit| unit.forge_identifier.clone())
                 .collect(),
             unknown_unit_identifiers: recovered_units.unknown_identifiers,
+            project_display_units: recovered_units.display_units,
             wall_curve_lengths_feet: walker_stats.wall_curve_lengths_feet,
             walls_type_confirmed: walker_stats.walls_type_confirmed,
+            element_provenance: None,
+            element_record_stages,
         },
         source_coverage: {
             let coverage = SourceCoverageDiagnostics::measure(
@@ -3973,9 +5291,96 @@ pub fn build_export_diagnostics_with_limits(
         warnings,
         confidence,
         formats_latest_integrity,
+        export_decisions: None,
+        room_phase_fallback,
     };
     record_unread_streams(&mut diagnostics, rf.unread_streams());
-    diagnostics
+    record_work_budget_stops(&mut diagnostics, rf.budget_stops());
+    (diagnostics, decisions)
+}
+
+/// How a skipped item's `classes` are keyed.
+#[derive(Clone, Copy)]
+enum ClassesBy {
+    /// By the decisions' class.
+    Class,
+    /// By the decisions' detail.
+    Detail,
+    /// Not at all.
+    Nothing,
+}
+
+/// The element-skipped decisions of `reason` for `elements`, with `phase`'s
+/// name as the detail of those that have none (#1326).
+fn left_out_decisions(
+    reason: &str,
+    phase: Option<&str>,
+    elements: Vec<crate::partition_element_records::LeftOutElement>,
+) -> Vec<export_decisions::ExportDecision> {
+    elements
+        .into_iter()
+        .map(|element| {
+            let mut decision = export_decisions::ExportDecision::new(
+                export_decisions::DecisionStage::ElementSkipped,
+                reason,
+            );
+            decision.element_id = element.element_id;
+            decision.class = Some(element.class);
+            decision.stream = element.stream;
+            decision.offset = element.offset;
+            decision.detail = element.detail.or_else(|| phase.map(str::to_string));
+            decision
+        })
+        .collect()
+}
+
+/// The `skipped` item of `decisions`, all of one `reason` (and `phase`), or
+/// `None` for none: the count is how many there are, the classes are counted
+/// from them as `by` says.
+fn counted_item(
+    reason: &str,
+    phase: Option<String>,
+    decisions: &[export_decisions::ExportDecision],
+    by: ClassesBy,
+) -> Option<SkippedExportItem> {
+    if decisions.is_empty() {
+        return None;
+    }
+    let mut classes = std::collections::BTreeMap::new();
+    for decision in decisions {
+        let key = match by {
+            ClassesBy::Class => decision.class.as_ref(),
+            ClassesBy::Detail => decision.detail.as_ref(),
+            ClassesBy::Nothing => None,
+        };
+        if let Some(key) = key {
+            *classes.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    Some(SkippedExportItem {
+        phase,
+        reason: reason.into(),
+        count: decisions.len(),
+        classes,
+        sample_names: Vec::new(),
+    })
+}
+
+/// Make the decisions of `reason` for `elements` and the `skipped` item they
+/// are counted in, in that order, when there are any.
+fn record_left_out(
+    skipped: &mut Vec<SkippedExportItem>,
+    decisions: &mut Vec<export_decisions::ExportDecision>,
+    reason: &str,
+    phase: Option<String>,
+    elements: Vec<crate::partition_element_records::LeftOutElement>,
+    by: ClassesBy,
+) {
+    let made = left_out_decisions(reason, phase.as_deref(), elements);
+    if let Some(item) = counted_item(reason, phase, &made, by) {
+        skipped.push(item);
+    }
+    decisions.extend(made);
 }
 
 /// The skipped-item reason for streams a resource limit kept from being read
@@ -3985,6 +5390,14 @@ pub const UNREAD_STREAMS_REASON: &str = "stream_not_read_resource_limit";
 
 /// How each warning about a stream not read whole begins.
 const UNREAD_STREAM_WARNING: &str = "Not read whole: ";
+
+/// The [`SkippedExportItem::reason`] of the readers that stopped at a work
+/// budget (#1833, #1845), counted by reader in its `classes`.
+pub const WORK_BUDGET_REASON: &str = "work_budget_reached";
+
+/// The start of each warning [`record_unread_streams`] writes for a reader
+/// that stopped at its work budget.
+const WORK_BUDGET_WARNING: &str = "Work budget reached: ";
 
 /// Put the streams a resource limit kept from being read whole
 /// ([`crate::RevitFile::unread_streams`], #1075) into `diagnostics`: one
@@ -4008,6 +5421,7 @@ pub fn record_unread_streams(
             *streams.entry(stream.name.clone()).or_insert(0) += 1;
         }
         diagnostics.skipped.push(SkippedExportItem {
+            phase: None,
             reason: UNREAD_STREAMS_REASON.into(),
             count: streams.len(),
             classes: streams,
@@ -4016,6 +5430,41 @@ pub fn record_unread_streams(
         for stream in unread {
             diagnostics.warnings.push(format!(
                 "{UNREAD_STREAM_WARNING}{stream}; the export is incomplete. Raise the limit to read it: rvt-ifc --large-model (or --max-stream-bytes / --max-inflate-bytes), or OpenLimits / RevitFile(max_stream_bytes=..., max_inflate_bytes=...) from Rust and Python."
+            ));
+        }
+    }
+    diagnostics.confidence.warning_count = diagnostics.warnings.len();
+}
+
+/// Put the readers that stopped at a work budget under this handle
+/// ([`crate::RevitFile::budget_stops`], #1833, #1845) into `diagnostics`:
+/// one skipped item ([`WORK_BUDGET_REASON`]) counting the stops by reader,
+/// and a warning per reader, in place of any an earlier call wrote. Each
+/// left out what was past its budget, as a stream a limit kept out is.
+pub(crate) fn record_work_budget_stops(
+    diagnostics: &mut ExportDiagnostics,
+    stopped: &crate::budget::Stops,
+) {
+    diagnostics
+        .skipped
+        .retain(|item| item.reason != WORK_BUDGET_REASON);
+    diagnostics
+        .warnings
+        .retain(|warning| !warning.starts_with(WORK_BUDGET_WARNING));
+    if !stopped.is_empty() {
+        diagnostics.skipped.push(SkippedExportItem {
+            phase: None,
+            reason: WORK_BUDGET_REASON.into(),
+            count: stopped.values().sum(),
+            classes: stopped
+                .iter()
+                .map(|(what, times)| ((*what).to_owned(), *times))
+                .collect(),
+            sample_names: Vec::new(),
+        });
+        for (what, times) in stopped {
+            diagnostics.warnings.push(format!(
+                "{WORK_BUDGET_WARNING}{what} stopped {times} time(s) at its work budget, and what it would have read is missing from the export. No real model is known to reach one; a file built to make the reader do unbounded work does."
             ));
         }
     }
@@ -4068,17 +5517,34 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
     let mut building_elements = 0usize;
     let mut building_elements_with_geometry = 0usize;
     let mut storey_bound_elements = 0usize;
-    let wholes: std::collections::BTreeSet<usize> = model
-        .entities
-        .iter()
-        .filter_map(|entity| match entity {
-            entities::IfcEntity::Aggregate { whole, .. } => Some(*whole),
-            _ => None,
-        })
-        .collect();
+    let wholes = wholes_carried_by_parts(model);
     let mut building_elements_carried_by_parts = 0usize;
     let mut body_sources = std::collections::BTreeMap::<String, usize>::new();
     let mut bounding_box_bodies = 0usize;
+    let mut bounding_box_spaces = 0usize;
+    let mut area_body_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut slab_shape_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut saved_mesh_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_base_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_end_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_end_sources = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_top_stubs_cut = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_profile_top_sources = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_profile_cuts = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_base_sources = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_ends_order_dependent = 0usize;
+    let mut wall_profile_sources = std::collections::BTreeMap::<String, usize>::new();
+    let mut wall_profile_refusals = std::collections::BTreeMap::<String, usize>::new();
+    let mut resolved_outline_spaces = 0usize;
+    let mut edge_outline_spaces = 0usize;
+    let mut approximate_outline_spaces = 0usize;
+    let mut space_kinds = std::collections::BTreeMap::<String, usize>::new();
+    let mut spaces_without_kind = 0usize;
+    let mut body_pieces_folded = std::collections::BTreeMap::<String, usize>::new();
+    // Where the writer puts each element: an element is bound to a storey when
+    // the export contains it in one, through its space, its whole or its host
+    // as well as directly.
+    let placements = step_writer::placements(model);
     for (index, entity) in model.entities.iter().enumerate() {
         if let entities::IfcEntity::BuildingElement {
             ifc_type,
@@ -4086,11 +5552,18 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
             extrusion,
             solid_shape,
             representation_map_index,
-            storey_index,
             property_set,
             ..
         } = entity
         {
+            // #1424: a piece the writer folds into another element's body is
+            // not written as an element. It clones its owner's properties,
+            // so it is counted apart and in none of the counts of the
+            // elements the IFC holds.
+            if matches!(placements[index], Some(step_writer::Placement::Folded)) {
+                *body_pieces_folded.entry(ifc_type.clone()).or_insert(0) += 1;
+                continue;
+            }
             // An opening (RE-84) is listed by type but is not a building
             // element: it has no body of its own, only the void it cuts.
             if ifc_type == "IFCOPENINGELEMENT" {
@@ -4099,25 +5572,119 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
             }
             let properties = property_set.iter().flat_map(|set| &set.properties);
             let mut source = None;
+            let mut space_outline = None;
+            let mut space_kind = None;
             let mut profile_resolved = false;
             for property in properties {
                 match (property.name.as_str(), &property.value) {
+                    (
+                        export_content::AREA_BODY_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *area_body_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::SLAB_SHAPE_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *slab_shape_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::SAVED_MESH_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *saved_mesh_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_BASE_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_base_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_END_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_end_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_END_SOURCE_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_end_sources.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_TOP_STUB_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_top_stubs_cut.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_PROFILE_TOP_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_profile_top_sources.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_PROFILE_CUT_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_profile_cuts.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_BASE_SOURCE_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_base_sources.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_PROFILE_SOURCE_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_profile_sources.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_PROFILE_REFUSAL_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => *wall_profile_refusals.entry(text.clone()).or_insert(0) += 1,
+                    (
+                        export_content::WALL_END_ORDER_DEPENDENT_PROPERTY,
+                        entities::PropertyValue::Integer(count),
+                    ) => {
+                        wall_ends_order_dependent += usize::try_from(*count).unwrap_or(0);
+                    }
                     ("BodySource", entities::PropertyValue::Text(text)) => source = Some(text),
+                    (
+                        export_content::SPACE_OUTLINE_SOURCE_PROPERTY,
+                        entities::PropertyValue::Text(text),
+                    ) => space_outline = Some(text),
+                    (export_content::SPACE_KIND_PROPERTY, entities::PropertyValue::Text(text)) => {
+                        space_kind = Some(text)
+                    }
                     ("ProfileResolved", entities::PropertyValue::Boolean(true)) => {
                         profile_resolved = true
                     }
                     _ => {}
                 }
             }
+            if ifc_type == "IFCSPACE" {
+                match space_kind {
+                    Some(kind) => *space_kinds.entry(kind.clone()).or_insert(0) += 1,
+                    None => spaces_without_kind += 1,
+                }
+            }
             if let Some(source) = source {
                 *body_sources.entry(source.clone()).or_insert(0) += 1;
-                if source == export_content::RECORD_BBOX_BODY_SOURCE && !profile_resolved {
+                // A beam drawn as its record box along its line (RE-328) is
+                // still the record box's extents, only turned to the line.
+                if (source == export_content::RECORD_BBOX_BODY_SOURCE
+                    || source == export_content::BEAM_BOX_BODY_SOURCE)
+                    && !profile_resolved
+                {
                     bounding_box_bodies += 1;
+                }
+            }
+            if ifc_type == "IFCSPACE"
+                && space_outline
+                    .is_some_and(|text| text == export_content::SPACE_OUTLINE_RECORD_BOX)
+            {
+                bounding_box_spaces += 1;
+            }
+            if ifc_type == "IFCSPACE" {
+                match space_outline.map(String::as_str) {
+                    Some(export_content::SPACE_OUTLINE_STORED_SOLID_FACES) => {
+                        resolved_outline_spaces += 1;
+                    }
+                    Some(export_content::SPACE_OUTLINE_STORED_SOLID_APPROXIMATE) => {
+                        approximate_outline_spaces += 1;
+                    }
+                    Some(export_content::SPACE_OUTLINE_STORED_SOLID_EDGES) => {
+                        edge_outline_spaces += 1;
+                    }
+                    _ => {}
                 }
             }
             building_elements += 1;
             *by_ifc_type.entry(ifc_type.clone()).or_insert(0) += 1;
-            if storey_index.is_some() {
+            if step_writer::storey_of(&placements, index).is_some() {
                 storey_bound_elements += 1;
             }
             if location_feet.is_some()
@@ -4163,55 +5730,164 @@ fn exported_model_diagnostics(model: &IfcModel) -> ExportedModelDiagnostics {
         layered_element_count: model.element_layers.len(),
         body_sources,
         bounding_box_bodies,
+        bounding_box_spaces,
+        area_body_refusals,
+        slab_shape_refusals,
+        saved_mesh_refusals,
+        wall_base_refusals,
+        wall_end_refusals,
+        wall_end_sources,
+        wall_top_stubs_cut,
+        wall_profile_top_sources,
+        wall_profile_cuts,
+        wall_base_sources,
+        wall_ends_order_dependent,
+        wall_profile_sources,
+        wall_profile_refusals,
+        resolved_outline_spaces,
+        edge_outline_spaces,
+        approximate_outline_spaces,
+        space_kinds,
+        spaces_without_kind,
+        wall_cut_openings_left_out: model.wall_cut_openings_left_out.clone(),
+        wall_end_reads_unmarked: model.wall_end_reads_unmarked.clone(),
+        wall_profile_height_checks: model.wall_profile_height_checks.clone(),
+        port_joins_left_out: model.port_joins_left_out.clone(),
+        body_pieces_folded,
     }
 }
 
 #[derive(Debug)]
 struct GeometryGapBucket {
     reason: &'static str,
+    stage: export_decisions::DecisionStage,
     count: usize,
     classes: std::collections::BTreeMap<String, usize>,
     sample_names: Vec<String>,
+    /// One decision per element added (#1326).
+    decisions: Vec<export_decisions::ExportDecision>,
 }
 
 impl GeometryGapBucket {
-    fn new(reason: &'static str) -> Self {
+    fn new(reason: &'static str, stage: export_decisions::DecisionStage) -> Self {
         Self {
             reason,
+            stage,
             count: 0,
             classes: std::collections::BTreeMap::new(),
             sample_names: Vec::new(),
+            decisions: Vec::new(),
         }
     }
 
-    fn add(&mut self, ifc_type: &str, name: &str) {
+    fn add(&mut self, ifc_type: &str, name: &str, element_id: Option<u32>) {
         self.count += 1;
         *self.classes.entry(ifc_type.to_string()).or_insert(0) += 1;
         if self.sample_names.len() < 12 {
             self.sample_names.push(name.to_string());
         }
+        let mut decision = export_decisions::ExportDecision::new(self.stage, self.reason);
+        decision.element_id = element_id;
+        decision.class = Some(ifc_type.to_string());
+        self.decisions.push(decision);
     }
 
-    fn into_item(self) -> Option<SkippedExportItem> {
-        (self.count > 0).then(|| SkippedExportItem {
+    fn into_parts(
+        self,
+    ) -> (
+        Option<SkippedExportItem>,
+        Vec<export_decisions::ExportDecision>,
+    ) {
+        let item = (self.count > 0).then(|| SkippedExportItem {
+            phase: None,
             reason: self.reason.into(),
             count: self.count,
             classes: self.classes,
             sample_names: self.sample_names,
-        })
+        });
+        (item, self.decisions)
     }
 }
 
-fn geometry_gap_skipped_items(model: &IfcModel) -> Vec<SkippedExportItem> {
-    let mut unsupported_curve = GeometryGapBucket::new("unsupported_geometry_curve");
-    let mut unsupported_profile = GeometryGapBucket::new("unsupported_geometry_profile");
-    let mut unresolved_host = GeometryGapBucket::new("unsupported_geometry_unresolved_host");
-    let mut missing_level = GeometryGapBucket::new("unsupported_geometry_missing_level");
-    let mut missing_dimensions = GeometryGapBucket::new("unsupported_geometry_missing_dimensions");
-    let mut floor_boundary_only = GeometryGapBucket::new("floor_boundary_annotation_only");
-    let mut opening_index_only = GeometryGapBucket::new("opening_index_without_host_geometry");
+/// The element's Revit ElementId, which the export writes as its `Tag`.
+fn element_tag(type_guid: &Option<String>) -> Option<u32> {
+    type_guid.as_deref().and_then(|tag| tag.parse().ok())
+}
 
-    for entity in &model.entities {
+/// The building elements that are the whole of an `IfcRelAggregates` with at
+/// least one part that has a body: the parts carry the whole's body, as Revit's
+/// export draws a stair (RE-39) and a curtain wall (RE-46). A whole whose parts
+/// have no body is not carried, and still lacks its body (RE-440). The one rule
+/// the export summary's `building_elements_carried_by_parts` and the geometry
+/// gaps both read, so an element is never counted as both.
+fn wholes_carried_by_parts(model: &IfcModel) -> std::collections::BTreeSet<usize> {
+    let has_body = |index: usize| {
+        matches!(
+            model.entities.get(index),
+            Some(entities::IfcEntity::BuildingElement {
+                extrusion,
+                solid_shape,
+                representation_map_index,
+                ..
+            }) if extrusion.is_some() || solid_shape.is_some() || representation_map_index.is_some()
+        )
+    };
+    model
+        .entities
+        .iter()
+        .filter_map(|entity| match entity {
+            entities::IfcEntity::Aggregate { whole, parts }
+                if parts.iter().any(|&part| has_body(part)) =>
+            {
+                Some(*whole)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The geometry gaps of `model` as `skipped` items, and the decision behind
+/// each element counted in them (#1326). A piece the writer folds into another
+/// element's body is none of the elements counted (#1424).
+fn geometry_gap_skipped_items(
+    model: &IfcModel,
+) -> (
+    Vec<SkippedExportItem>,
+    Vec<export_decisions::ExportDecision>,
+) {
+    use export_decisions::DecisionStage;
+    let mut unsupported_curve =
+        GeometryGapBucket::new("unsupported_geometry_curve", DecisionStage::BodyNotDrawn);
+    let mut unsupported_profile =
+        GeometryGapBucket::new("unsupported_geometry_profile", DecisionStage::BodyNotDrawn);
+    let mut unresolved_host = GeometryGapBucket::new(
+        "unsupported_geometry_unresolved_host",
+        DecisionStage::OpeningNotCut,
+    );
+    let mut missing_level = GeometryGapBucket::new(
+        "unsupported_geometry_missing_level",
+        DecisionStage::StoreyNotBound,
+    );
+    let mut missing_dimensions = GeometryGapBucket::new(
+        "unsupported_geometry_missing_dimensions",
+        DecisionStage::BodyNotDrawn,
+    );
+    let mut floor_boundary_only = GeometryGapBucket::new(
+        "floor_boundary_annotation_only",
+        DecisionStage::OutlineNotRead,
+    );
+
+    let placements = step_writer::placements(model);
+    // A whole whose aggregated parts carry its body, as Revit's export draws a
+    // stair (RE-39) and a curtain wall (RE-46), lacks no body of its own: it is
+    // counted in `building_elements_carried_by_parts` (RE-440).
+    let wholes = wholes_carried_by_parts(model);
+    // A part of an aggregate reaches the spatial structure through its whole
+    // (#323), so it is in no storey of its own only where its whole is none:
+    // the stair flights and landings of a model are in the storey of their stair
+    // (#1842).
+    let aggregate_parts = step_writer::aggregate_parts_of_elements(model);
+    for (index, entity) in model.entities.iter().enumerate() {
         let entities::IfcEntity::BuildingElement {
             ifc_type,
             name,
@@ -4222,61 +5898,219 @@ fn geometry_gap_skipped_items(model: &IfcModel) -> Vec<SkippedExportItem> {
             solid_shape,
             representation_map_index,
             property_set,
+            type_guid,
             ..
         } = entity
         else {
             continue;
         };
+        // #1424: a piece folded into another element's body is no element of
+        // the IFC and clones its owner's properties and storey: a gap it
+        // shares with its owner is one gap.
+        if matches!(placements[index], Some(step_writer::Placement::Folded)) {
+            continue;
+        }
+        let id = element_tag(type_guid);
 
         let has_body_shape =
             extrusion.is_some() || solid_shape.is_some() || representation_map_index.is_some();
         let floor_annotation = property_set
             .as_ref()
             .is_some_and(|p| p.name == "RvtFloorGeometry");
-        let opening_annotation = property_set
-            .as_ref()
-            .is_some_and(|p| p.name == "RvtArcWallRectOpening");
 
         // Honest partial recovers: do not dump them into the hard
         // "unsupported_geometry_*" buckets used for walls missing curves.
         if floor_annotation && !has_body_shape {
-            floor_boundary_only.add(ifc_type, name);
-            continue;
-        }
-        if opening_annotation {
-            opening_index_only.add(ifc_type, name);
+            floor_boundary_only.add(ifc_type, name, id);
             continue;
         }
 
-        if storey_index.is_none() {
-            missing_level.add(ifc_type, name);
+        if storey_index.is_none() && !aggregate_parts.contains(&index) {
+            missing_level.add(ifc_type, name, id);
         }
         if location_feet.is_none() {
-            unsupported_curve.add(ifc_type, name);
+            unsupported_curve.add(ifc_type, name, id);
         }
-        if !has_body_shape {
-            missing_dimensions.add(ifc_type, name);
+        let carried_by_parts = !has_body_shape && wholes.contains(&index);
+        if !has_body_shape && !carried_by_parts {
+            missing_dimensions.add(ifc_type, name, id);
         }
-        if location_feet.is_some() && !has_body_shape {
-            unsupported_profile.add(ifc_type, name);
+        if location_feet.is_some() && !has_body_shape && !carried_by_parts {
+            unsupported_profile.add(ifc_type, name, id);
         }
         if hosted_geometry_type(ifc_type) && host_element_index.is_none() {
-            unresolved_host.add(ifc_type, name);
+            unresolved_host.add(ifc_type, name, id);
         }
     }
 
-    [
+    let mut items = Vec::new();
+    let mut decisions = Vec::new();
+    for bucket in [
         unsupported_curve,
         unsupported_profile,
         unresolved_host,
         missing_level,
         missing_dimensions,
         floor_boundary_only,
-        opening_index_only,
-    ]
-    .into_iter()
-    .filter_map(GeometryGapBucket::into_item)
-    .collect()
+    ] {
+        let (item, made) = bucket.into_parts();
+        items.extend(item);
+        decisions.extend(made);
+    }
+    (items, decisions)
+}
+
+/// The decisions behind `exported.bounding_box_bodies`,
+/// `exported.bounding_box_spaces`, `exported.area_body_refusals`,
+/// `exported.slab_shape_refusals`, `exported.wall_base_refusals`,
+/// `exported.wall_end_refusals`, `exported.wall_profile_refusals` and
+/// `exported.saved_mesh_refusals` (#1326, #1384, #1396, #1473, #1645), read
+/// from `model` as
+/// [`exported_model_diagnostics`] counts them: a body that is only its
+/// record's box, a room or space whose outline is its record's box, an Area
+/// with no body, a shape-edited floor kept as its box, a wall that keeps its
+/// base and a wall that keeps its end, each with its ElementId. A piece the
+/// writer folds into another element's body (#1424) has none: it clones its
+/// owner's properties and is not an element the IFC holds.
+pub(crate) fn model_decisions(model: &IfcModel) -> Vec<export_decisions::ExportDecision> {
+    use export_decisions::{DecisionStage, ExportDecision};
+    let mut decisions = Vec::new();
+    let placements = step_writer::placements(model);
+    for (index, entity) in model.entities.iter().enumerate() {
+        let entities::IfcEntity::BuildingElement {
+            ifc_type,
+            type_guid,
+            property_set,
+            ..
+        } = entity
+        else {
+            continue;
+        };
+        if matches!(placements[index], Some(step_writer::Placement::Folded)) {
+            continue;
+        }
+        if ifc_type == "IFCOPENINGELEMENT" {
+            continue;
+        }
+        let id = element_tag(type_guid);
+        let mut source = None;
+        let mut space_outline = None;
+        let mut refusals: Vec<&String> = Vec::new();
+        let mut slab_refusals: Vec<&String> = Vec::new();
+        let mut base_refusals: Vec<&String> = Vec::new();
+        let mut end_refusals: Vec<&String> = Vec::new();
+        let mut profile_refusals: Vec<&String> = Vec::new();
+        let mut saved_refusals: Vec<&String> = Vec::new();
+        let mut profile_resolved = false;
+        for property in property_set.iter().flat_map(|set| &set.properties) {
+            match (property.name.as_str(), &property.value) {
+                (
+                    export_content::AREA_BODY_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => refusals.push(text),
+                (
+                    export_content::SLAB_SHAPE_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => slab_refusals.push(text),
+                (
+                    export_content::WALL_BASE_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => base_refusals.push(text),
+                (
+                    export_content::WALL_END_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => end_refusals.push(text),
+                (
+                    export_content::WALL_PROFILE_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => profile_refusals.push(text),
+                (
+                    export_content::SAVED_MESH_REFUSAL_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => saved_refusals.push(text),
+                ("BodySource", entities::PropertyValue::Text(text)) => source = Some(text),
+                (
+                    export_content::SPACE_OUTLINE_SOURCE_PROPERTY,
+                    entities::PropertyValue::Text(text),
+                ) => space_outline = Some(text),
+                ("ProfileResolved", entities::PropertyValue::Boolean(true)) => {
+                    profile_resolved = true
+                }
+                _ => {}
+            }
+        }
+        let mut push = |stage, reason: &str, detail: Option<&String>| {
+            let mut decision = ExportDecision::new(stage, reason);
+            decision.element_id = id;
+            decision.class = Some(ifc_type.clone());
+            decision.detail = detail.cloned();
+            decisions.push(decision);
+        };
+        for text in refusals {
+            push(
+                DecisionStage::OutlineNotRead,
+                "area_body_refused",
+                Some(text),
+            );
+        }
+        for text in slab_refusals {
+            push(
+                DecisionStage::BodyLeftAsBox,
+                "slab_shape_refused",
+                Some(text),
+            );
+        }
+        for text in base_refusals {
+            push(
+                DecisionStage::BodyLeftAsBox,
+                "wall_base_cut_refused",
+                Some(text),
+            );
+        }
+        for text in end_refusals {
+            push(
+                DecisionStage::BodyLeftAsBox,
+                "wall_end_extension_refused",
+                Some(text),
+            );
+        }
+        for text in profile_refusals {
+            push(
+                DecisionStage::BodyLeftAsBox,
+                "wall_profile_extension_refused",
+                Some(text),
+            );
+        }
+        for text in saved_refusals {
+            push(
+                DecisionStage::BodyLeftAsBox,
+                "saved_mesh_not_used",
+                Some(text),
+            );
+        }
+        if let Some(source) = source {
+            if (source == export_content::RECORD_BBOX_BODY_SOURCE
+                || source == export_content::BEAM_BOX_BODY_SOURCE)
+                && !profile_resolved
+            {
+                push(
+                    DecisionStage::BodyLeftAsBox,
+                    "body_is_record_box",
+                    Some(source),
+                );
+            }
+        }
+        if ifc_type == "IFCSPACE"
+            && space_outline.is_some_and(|text| text == export_content::SPACE_OUTLINE_RECORD_BOX)
+        {
+            push(
+                DecisionStage::OutlineNotRead,
+                "space_outline_is_record_box",
+                None,
+            );
+        }
+    }
+    decisions
 }
 
 fn hosted_geometry_type(ifc_type: &str) -> bool {
@@ -4377,9 +6211,14 @@ fn unsupported_export_features(model: &IfcModel) -> Vec<String> {
         // landed IFCCOLUMN bodies while Floors/Rooms stay annotations).
         features.push("partial_element_geometry".into());
     }
-    // Compound assemblies (layer widths) remain open even when display
-    // Material names are recovered into IfcMaterial.
-    features.push("revit_compound_assemblies_and_walltype_widths".into());
+    // A host element's layers, each with its material and width, are read
+    // from its type's compound structure (RE-53, RE-112) and written as an
+    // `IfcMaterialLayerSetUsage` (RE-58: Revit's on 88 of 88 sets on Core
+    // Interior and 15 of 15 on RE1 Architecture). The gap is a host element
+    // written without them.
+    if model.entities.iter().any(host_element_without_layers) {
+        features.push("revit_compound_assemblies_and_walltype_widths".into());
+    }
     if model.materials.is_empty() {
         features.push("revit_material_display_names".into());
     }
@@ -4411,9 +6250,6 @@ fn unsupported_export_features(model: &IfcModel) -> Vec<String> {
         // closed, the host-binding half is not.
         features.push("door_window_host_wall_binding".into());
     }
-    // Opening-index rows may be present in production_class_counts without
-    // IFC emission until host Wall ElementIds join.
-    features.push("opening_index_to_ifc_openingelement_host_join".into());
     // RE-19 stands: an `IFCWALL` recovered from a partition element record
     // (#211) is not a schema-field wall decode. Only a wall carrying a
     // non-element-record body clears this feature.
@@ -4448,6 +6284,9 @@ struct ProductionWalkerStats {
     class_counts: std::collections::BTreeMap<String, usize>,
     mean_element_confidence: Option<f32>,
     elements_below_min_confidence: usize,
+    /// The elements counted in `elements_below_min_confidence`, each with its
+    /// record's place where it has one (#1326).
+    below_min_confidence: Vec<crate::partition_element_records::LeftOutElement>,
     /// Exported elements whose "Export to IFC As" value the export does not
     /// apply, by `"<value> on <class>"` (#792).
     unapplied_export_values: std::collections::BTreeMap<String, usize>,
@@ -4462,24 +6301,35 @@ fn production_walker_stats(
     walker_limits: crate::walker::WalkerLimits,
 ) -> ProductionWalkerStats {
     let mut stats = ProductionWalkerStats::default();
-    let Ok(iter) = crate::walker::iter_elements_with_limits(
+    let Ok(elements) = crate::walker::walk_shared(
         rf,
         crate::walker::PRODUCTION_ELEMENT_MIN_SCORE,
         walker_limits,
+        &crate::control::WalkerControl::default(),
     ) else {
         return stats;
     };
     let mut sum = 0.0_f32;
     let mut n = 0usize;
     let min_c = crate::walker::DEFAULT_MIN_ELEMENT_CONFIDENCE;
-    for el in iter {
+    for el in elements.iter() {
         *stats.class_counts.entry(el.class.clone()).or_insert(0) += 1;
         sum += el.provenance.confidence;
         n += 1;
         if !el.meets_confidence(min_c) {
             stats.elements_below_min_confidence += 1;
+            let (stream, offset) = element_provenance::placement(el);
+            stats
+                .below_min_confidence
+                .push(crate::partition_element_records::LeftOutElement {
+                    element_id: el.id,
+                    class: el.class.clone(),
+                    stream,
+                    offset,
+                    detail: None,
+                });
         } else {
-            if let Some(value) = export_content::unapplied_export_value(&el) {
+            if let Some(value) = export_content::unapplied_export_value(el) {
                 *stats
                     .unapplied_export_values
                     .entry(format!("{value} on {}", el.class))
@@ -4514,8 +6364,9 @@ fn production_walker_stats(
 /// Each element's type name, the `Reference` in any of its `Pset_` sets, by
 /// its index in `model.entities`: what an opening of the element's own
 /// geometry (a floor's sketch void, a face-hosted cut) carries as its
-/// `Pset_OpeningElementCommon.Reference`, as Revit's export writes it
-/// (RE-237).
+/// `Pset_OpeningElementCommon.Reference` and
+/// `Pset_EnvironmentalImpactIndicators.Reference`, as Revit's export writes
+/// them (RE-237, RE-382).
 pub(crate) fn host_references(model: &IfcModel) -> std::collections::HashMap<usize, String> {
     let mut out = std::collections::HashMap::new();
     for entity in &model.entities {
@@ -4542,10 +6393,34 @@ pub(crate) fn host_references(model: &IfcModel) -> std::collections::HashMap<usi
     out
 }
 
+/// A wall, a slab other than a stair landing, a roof or a ceiling written
+/// with no material layer set: an element of a host type, whose layers the
+/// type's compound structure holds, whose layers were not read.
+fn host_element_without_layers(entity: &entities::IfcEntity) -> bool {
+    let entities::IfcEntity::BuildingElement {
+        ifc_type,
+        predefined_type,
+        material_layer_set_index: None,
+        ..
+    } = entity
+    else {
+        return false;
+    };
+    let predefined = predefined_type.as_deref();
+    match ifc_type.to_ascii_uppercase().as_str() {
+        "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCROOF" => true,
+        "IFCSLAB" => predefined != Some("LANDING"),
+        "IFCCOVERING" => predefined == Some("CEILING"),
+        _ => false,
+    }
+}
+
 /// The property values `write_step` writes in `Pset_` sets, counted as it
 /// emits them: every building element's own set and further sets, then each
 /// storey's sets and the building's when the model has a storey, and an
-/// opening of its host's own geometry's `Reference` (RE-237).
+/// opening of its host's own geometry's `Reference` twice (RE-237, RE-382). A piece the
+/// writer folds into another element's body writes none (#1424): it is no
+/// element of the IFC, though it holds the sets of its owner.
 fn pset_property_value_count(model: &IfcModel) -> usize {
     let values = |set: &entities::PropertySet| {
         if set.name.starts_with("Pset_") {
@@ -4554,22 +6429,27 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
             0
         }
     };
-    let is_building_element = |index: usize| {
+    let placements = step_writer::placements(model);
+    let is_written_element = |index: usize| {
         matches!(
             model.entities.get(index),
             Some(entities::IfcEntity::BuildingElement { .. })
+        ) && !matches!(
+            placements.get(index),
+            Some(Some(step_writer::Placement::Folded))
         )
     };
     let elements: usize = model
         .entities
         .iter()
-        .map(|entity| match entity {
+        .enumerate()
+        .map(|(index, entity)| match entity {
             entities::IfcEntity::BuildingElement {
                 property_set: Some(set),
                 ..
-            } => values(set),
+            } if is_written_element(index) => values(set),
             entities::IfcEntity::ElementPropertySet { element, set }
-                if is_building_element(*element) =>
+                if is_written_element(*element) =>
             {
                 values(set)
             }
@@ -4577,7 +6457,10 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
         })
         .sum();
     let references = host_references(model);
-    let openings = model
+    // RE-237, RE-382: an opening of its host's own geometry holds the host's
+    // type name twice, in `Pset_OpeningElementCommon` and
+    // `Pset_EnvironmentalImpactIndicators`.
+    let openings = 2 * model
         .entities
         .iter()
         .filter(|entity| match entity {
@@ -4586,10 +6469,43 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
             _ => false,
         })
         .count();
-    let storeys: usize = model
-        .building_storeys
+    // RE-321: a wall's cut opening holds its cutter's type name twice, in
+    // `Pset_OpeningElementCommon` and `Pset_EnvironmentalImpactIndicators`,
+    // and (RE-386) each property its cutter's parameters name in its set.
+    let mut cutter_values = std::collections::BTreeMap::<usize, usize>::new();
+    for entity in &model.entities {
+        if let entities::IfcEntity::CutterOpeningSet { element, set } = entity {
+            *cutter_values.entry(*element).or_default() += values(set);
+        }
+    }
+    let wall_cuts: usize = model
+        .entities
         .iter()
-        .flat_map(|_| entities::PropertySet::storey_sets())
+        .map(|entity| match entity {
+            entities::IfcEntity::WallCutOpening { reference_from, .. } => {
+                2 * usize::from(references.contains_key(reference_from))
+                    + cutter_values.get(reference_from).copied().unwrap_or(0)
+            }
+            _ => 0,
+        })
+        .sum();
+    // RE-381: so does the opening of a wall's own elevation profile, where the
+    // wall has one and the opening is written (a region cut in the wall's body
+    // has no outline left).
+    let wall_profiles = 2 * model
+        .entities
+        .iter()
+        .filter(|entity| match entity {
+            entities::IfcEntity::WallProfileOpening {
+                host, outline_feet, ..
+            } => outline_feet.len() >= 3 && references.contains_key(host),
+            _ => false,
+        })
+        .count();
+    let storeys: usize = (0..model.building_storeys.len())
+        .flat_map(|index| {
+            entities::PropertySet::storey_sets_for(model.storey_properties.get(&index))
+        })
         .map(|set| values(&set))
         .sum();
     let building = if model.building_storeys.is_empty() {
@@ -4597,9 +6513,15 @@ fn pset_property_value_count(model: &IfcModel) -> usize {
     } else {
         values(&entities::PropertySet::building_set(
             model.building_storeys.len(),
-        ))
+        )) - usize::from(!step_writer::every_storey_holds_an_element(model))
     };
-    elements + storeys + building + openings
+    elements
+        + storeys
+        + building
+        + openings
+        + wall_cuts
+        + wall_profiles
+        + step_writer::type_object_pset_values(model)
 }
 
 fn export_confidence_summary(

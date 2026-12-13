@@ -47,11 +47,22 @@ fn discover_rvts(dir: &PathBuf) -> Vec<PathBuf> {
     out
 }
 
+fn require_corpus() -> bool {
+    std::env::var("RVT_REQUIRE_CORPUS")
+        .ok()
+        .is_some_and(|v| v == "1" || v == "true")
+}
+
 #[test]
 fn full_pipeline_works_on_every_project_rvt_in_corpus() {
     let dir = project_dir();
     let files = discover_rvts(&dir);
     if files.is_empty() {
+        assert!(
+            !require_corpus(),
+            "RVT_REQUIRE_CORPUS is set but no .rvt files were found under {}",
+            dir.display()
+        );
         eprintln!(
             "skipping: no .rvt files found under {} — set RVT_PROJECT_CORPUS_DIR",
             dir.display()
@@ -142,4 +153,40 @@ fn exercise_full_pipeline(path: &PathBuf) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// `ProjectInformation` is a ZIP holding the project's Atom entry, deflated,
+/// and the entry's own `<title>` is the name the project was saved under: the
+/// two MIT magnetar files, Revit 2023 and 2024, keep theirs. (`PartAtom::title`
+/// is the last title-like element, a parameter group's on a project, such as
+/// "Other".) This reads the archive end to end through the reader's own
+/// inflate limit.
+#[test]
+fn project_information_titles_are_the_saved_names() {
+    let dir = project_dir();
+    let mut checked = 0;
+    for stem in ["2024_Core_Interior", "Revit_IFC5_Einhoven"] {
+        let path = dir.join(format!("{stem}.rvt"));
+        if !path.exists() {
+            assert!(
+                !require_corpus(),
+                "RVT_REQUIRE_CORPUS is set but {stem}.rvt is not under {}",
+                dir.display()
+            );
+            eprintln!("skipping {stem}: not under {}", dir.display());
+            continue;
+        }
+        let mut rf = RevitFile::open(&path).expect("open");
+        let atom = rf
+            .project_information()
+            .expect("read ProjectInformation")
+            .expect("a project file carries ProjectInformation");
+        assert_eq!(
+            atom.entry_title.as_deref(),
+            Some(stem),
+            "{stem}: entry title"
+        );
+        checked += 1;
+    }
+    eprintln!("ProjectInformation titles checked on {checked} files");
 }

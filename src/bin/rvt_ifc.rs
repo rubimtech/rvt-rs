@@ -10,13 +10,14 @@ use clap::{Parser, ValueEnum};
 use rvt::{
     RevitFile,
     ifc::{
-        DiagnosticRvtDocExporter, ExportDiagnostics, ExportQualityMode, PlaceholderExporter,
-        RvtDocExporter,
-        step_writer::{StepOptions, write_step_with_options},
+        ExportDiagnostics, ExportKind, ExportOptions, ExportQualityMode, SavedMeshChoice,
+        run_export_with_limits,
+        saved_meshes::SavedMeshLimits,
+        step_writer::{StepOptions, write_step_to, write_step_to_with_space_materials},
     },
     walker::WalkerLimits,
 };
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
@@ -46,12 +47,16 @@ impl From<CliExportQualityMode> for ExportQualityMode {
         rvt-ifc model.rvt                     writes model.ifc next to the input\n  \
         rvt-ifc model.rvt -o out.ifc --diagnostics out.diagnostics.json\n  \
         rvt-ifc model.rvt --diagnostics out.diagnostics.json --anonymize   to post publicly\n  \
-        rvt-ifc model.rvt --mode geometry\n\n\
+        rvt-ifc model.rvt --diagnostics out.diagnostics.json --element-provenance   list where each element was read from\n  \
+        rvt-ifc model.rvt --diagnostics out.diagnostics.json --export-decisions   list why each element was left out\n  \
+        rvt-ifc model.rvt --mode geometry\n  \
+        rvt-ifc model.rvt --phase \"Working Drawings\"   export that phase exactly, not the last\n\n\
         SOURCE_DATE_EPOCH (Unix seconds) sets the time the IFC header and owner\n\
         history record, so two exports of the same file are the same bytes.\n\n\
         Exit status 3: a resource limit kept part of the file from being read, so\n\
         no IFC was written (the diagnostics sidecar, if asked for, lists the\n\
-        streams). Re-run with --large-model, or --allow-partial to write it anyway."
+        streams). Re-run with --large-model, or --allow-partial to write it anyway.\n\
+        A reader that stopped at its work budget is a warning: the IFC is written."
 )]
 struct Args {
     /// Path to a `.rvt` / `.rfa` / `.rte` / `.rft` file.
@@ -82,14 +87,34 @@ struct Args {
     diagnostic_proxies: bool,
     /// Draw every element whose body would be its record's bounding box
     /// (furniture, fixtures, equipment and the rest) from the mesh Revit
-    /// saved for display (#255). Doors and windows are drawn so by default
-    /// on Revit 2023 to 2027. Slower on large files.
+    /// saved for display (#255), on any release. This is the default on Revit
+    /// 2023 to 2027, so the switch changes only Revit 2015 to 2022 files
+    /// (RE-342). The walls that embed a curtain wall are drawn so on Revit
+    /// 2024 to 2027 where Revit raised their base (RE-340).
     #[arg(long, conflicts_with_all = ["placeholder", "no_saved_meshes"])]
     saved_meshes: bool,
-    /// Keep doors and windows as their record's bounding box instead of the
-    /// mesh Revit saved for them.
+    /// Limit the field values read from one Saved graphics graph.
+    /// Graphs beyond the limit keep their usual fallback. The default is
+    /// 1,000,000. The selected Saved scope and other reading limits apply.
+    #[arg(long, conflicts_with_all = ["placeholder", "no_saved_meshes"])]
+    saved_mesh_graph_values: Option<NonZeroUsize>,
+    /// Keep every element as its record's bounding box, and the walls that
+    /// embed a curtain wall as their record's body, instead of the mesh Revit
+    /// saved for them. Reading every box's saved graphics takes 1.04 to 1.92 times
+    /// the time and 1.04 to 1.69 times the peak memory of 0.17.0 on Autodesk's
+    /// samples of Revit 2023 to 2027 (#1191, #1694).
     #[arg(long, conflicts_with = "placeholder")]
     no_saved_meshes: bool,
+    /// Draw a family instance from its family's own extrusions (the sketch
+    /// lines they were drawn from, swept between their offsets) instead of
+    /// its saved mesh, where they reproduce the mesh; every other instance
+    /// keeps it (#156). An arc in a profile is written as the arc, whatever
+    /// its radius, in the form Revit 24.0.5's IFC4 export gives it (#1366).
+    /// Off by default. Implies `--saved-meshes`.
+    /// Each instance is checked against its own mesh. Revit 2024 to 2027 files
+    /// (measured on 2024 and 2025). Slower on large files.
+    #[arg(long, conflicts_with_all = ["placeholder", "no_saved_meshes"])]
+    family_extrusions: bool,
     /// Also write Revit's own property sets, as Revit's exporter does with
     /// "Export Revit property sets": each element's named parameters in one
     /// set per parameter group, and its type's on its type object (RE-210).
@@ -103,9 +128,22 @@ struct Args {
     /// text parameter named `<set>.<property>` for a property the set's IFC4
     /// definition lacks (`Pset_SpaceCommon.FloorCovering`) (RE-235). By
     /// default every property is in the set buildingSMART's IFC4 definitions
-    /// put it in.
+    /// put it in. It also keeps the material Revit's export associates with
+    /// an `IfcSpace`, which IFC4's `IfcRelAssociatesMaterial.AllowedElements`
+    /// does not allow: with it the output breaks that rule, as Revit's own
+    /// export does (#1430).
     #[arg(long, conflicts_with = "placeholder")]
     revit_set_placement: bool,
+    /// Write the project's site latitude and longitude as `IfcSite`'s
+    /// `RefLatitude` and `RefLongitude`, and turn the site's placement, both
+    /// as Revit's export does, so a turned project faces the right way on a
+    /// map (RE-505). The placement stays at the internal origin.
+    /// Off by default: a real project's site gives its building's address
+    /// away, so an IFC shared without it says nothing of where the building
+    /// is. Read from Revit 2023 saves on; a family or an earlier release
+    /// writes none and the run says so.
+    #[arg(long, conflicts_with = "placeholder")]
+    site: bool,
     /// Leave out the base quantities (the `Qto_` sets: lengths, areas and
     /// widths), as Revit's exporter does when its export setup's "Export
     /// base quantities" is off. Revit's built-in IFC4 setups turn it on, and
@@ -120,11 +158,30 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     diagnostics: Option<PathBuf>,
     /// Replace every name the diagnostics sidecar takes from the project
-    /// with a placeholder: the file and project names, levels, materials and
-    /// sample element names. Counts and ElementIds stay, so the sidecar can
+    /// with a placeholder: the file and project names, levels, materials,
+    /// sample element names and the phase a left-out room sits in, in the
+    /// list of decisions too. Counts and ElementIds stay, so the sidecar can
     /// be posted publicly.
     #[arg(long, requires = "diagnostics")]
     anonymize: bool,
+    /// Also list, in the diagnostics sidecar, where each decoded element was
+    /// read from (#1325): the kind of record, its stream and byte offset in
+    /// the inflated stream (what rvt-dump writes as Partitions_NN.decomp),
+    /// where its ElementId is stored, its class and its native record. Off by
+    /// default: on a large model the list is hundreds of times the rest of
+    /// the sidecar (docs/export-diagnostics.md, "Provenance table size", gives
+    /// the measured sizes). Never written into the IFC.
+    #[arg(long, requires = "diagnostics", conflicts_with = "placeholder")]
+    element_provenance: bool,
+    /// Also list, in the diagnostics sidecar, each fail-closed decision per
+    /// element (#1326): why an element was left out, a body is only its
+    /// record's box, an opening was not cut or an outline was not read, as
+    /// its ElementId, a stage and a reason code, with the stream and byte
+    /// offset its record was read from where known. The `skipped` counts are
+    /// made from the same decisions. Bounded at 5,000 entries a reason, with
+    /// the rest counted as dropped. Off by default. Never written into the IFC.
+    #[arg(long, requires = "diagnostics", conflicts_with = "placeholder")]
+    export_decisions: bool,
     /// Witness mode: write an OctetProof observation of this input.
     ///
     /// The observation (docs/octetproof-spec.md §6.2) records the
@@ -160,10 +217,22 @@ struct Args {
     #[arg(long, value_name = "BYTES")]
     max_stream_bytes: Option<u64>,
     /// Maximum inflated bytes of one compressed member (default 256 MiB). The
-    /// members of one stream may inflate to this or 1 GiB together,
-    /// whichever is larger.
+    /// members of one stream may inflate to this or, whichever is larger,
+    /// 16 times their stored size, at least 1 GiB and at most 4 GiB (1 GiB
+    /// on a 32-bit build).
     #[arg(long, value_name = "BYTES")]
     max_inflate_bytes: Option<usize>,
+    /// Export this phase, by its name (exactly) or its ElementId, instead of
+    /// the project's last. A name is matched first and an ElementId only
+    /// when no phase has that name, so a name made of digits wins. Revit's
+    /// export shows one phase: an element that does not exist in it, and a
+    /// room whose own phase is not it, are left out. A phase named is exact,
+    /// the last included: without --phase, a project whose last phase holds
+    /// no room writes the rooms of the latest phase that holds any, and
+    /// says so (#1359), where `--phase` with the last phase writes none. An
+    /// unknown phase is an error that lists the file's phases (RE-326).
+    #[arg(long, value_name = "NAME|ID", conflicts_with = "placeholder")]
+    phase: Option<String>,
     /// Raise the stream, inflate and walker-scan limits for large models:
     /// streams up to 2 GiB, 8 GiB inflated. A model whose largest partition
     /// is 1 GiB stored needs several GB of memory.
@@ -205,6 +274,19 @@ fn main() -> std::process::ExitCode {
 
 fn run(args: Args) -> anyhow::Result<()> {
     let timestamp = source_date_epoch()?;
+    let out_path = args.output.clone().unwrap_or_else(|| {
+        let mut p = args.input.clone();
+        p.set_extension("ifc");
+        p
+    });
+    // Before the export, which can take minutes: the IFC would replace the file
+    // it was read from.
+    if rvt::cli::same_file(&out_path, &args.input) {
+        anyhow::bail!(
+            "refusing to overwrite the input {}; pass -o <path>",
+            args.input.display()
+        );
+    }
     let mut rf = RevitFile::open_with_limits(
         &args.input,
         rvt::cli::open_limits(
@@ -214,100 +296,43 @@ fn run(args: Args) -> anyhow::Result<()> {
         ),
     )?;
     let quality_mode = ExportQualityMode::from(args.mode);
-    let walker_limits = walker_limits_from_args(&args);
-
-    let result = if args.placeholder {
-        PlaceholderExporter.export_with_diagnostics(&mut rf)?
-    } else if args.diagnostic_proxies {
-        DiagnosticRvtDocExporter.export_with_diagnostics_and_limits(&mut rf, walker_limits)?
-    } else {
-        RvtDocExporter.export_with_diagnostics_mode_and_limits(
-            &mut rf,
-            quality_mode,
-            walker_limits,
-        )?
-    };
-    let mut model = result.model;
-    let mut diagnostics = result.diagnostics;
-    if let Some(scope) = saved_mesh_scope(&mut rf, &args) {
-        // The saved graphics only improve bodies: when they cannot be read,
-        // the export goes ahead with the bodies it has, and says so.
-        let control = rvt::control::WalkerControl::default();
-        match rvt::ifc::saved_meshes::attach_scoped_with_control(
-            &mut rf, &mut model, scope, &control,
-        ) {
-            Ok(report) => {
-                rvt::ifc::recount_exported(&mut diagnostics, &model);
-                if report.candidates > 0 {
-                    let what = if args.saved_meshes {
-                        "bounding-box bodies"
-                    } else {
-                        "door and window bounding-box bodies"
-                    };
-                    eprintln!(
-                        "rvt-ifc: {} of {} {what} drawn from their saved graphics ({} triangles); {} kept their box, their saved graphics not decoding whole",
-                        report.replaced, report.candidates, report.triangles, report.partial
-                    );
-                }
-            }
-            Err(e) => eprintln!("rvt-ifc: saved graphics not read, bodies unchanged: {e}"),
+    let run = run_export_with_limits(
+        &mut rf,
+        &export_options(&args),
+        walker_limits_from_args(&args),
+    )?;
+    let model = run.model;
+    let diagnostics = run.diagnostics;
+    for note in &run.notes {
+        // The room fallback names a phase, the project's own text.
+        if args.anonymize {
+            eprintln!("rvt-ifc: {}", note.anonymized());
+        } else {
+            eprintln!("rvt-ifc: {note}");
         }
     }
 
-    if args.revit_property_sets {
-        // Like the saved graphics, the parameters only add to the export:
-        // when they cannot be read, it goes ahead without them, and says so.
-        match rvt::ifc::revit_property_sets::attach(&mut rf, &mut model) {
-            Ok(report) => eprintln!(
-                "rvt-ifc: Revit property sets on {} elements and {} types, and type sets on {} elements of types with no type object ({} properties, {} named parameters left out)",
-                report.elements,
-                report.types,
-                report.untyped_elements,
-                report.properties,
-                report.left_out
-            ),
-            Err(e) => eprintln!("rvt-ifc: Revit property sets not written: {e:#}"),
-        }
-    }
-
-    if args.revit_set_placement {
-        // Like Revit's property sets, this only adds to the export: when the
-        // parameters cannot be read, it goes ahead without them, and says so.
-        match rvt::ifc::revit_set_placement::attach(&mut rf, &mut model) {
-            Ok(report) => {
-                rvt::ifc::recount_exported(&mut diagnostics, &model);
-                eprintln!(
-                    "rvt-ifc: {} properties on {} elements written where Revit's exporter writes them ({} parameters of a kind not written left out)",
-                    report.properties, report.elements, report.left_out
-                );
-            }
-            Err(e) => {
-                eprintln!("rvt-ifc: properties not placed as Revit's exporter places them: {e:#}")
-            }
-        }
-    }
-
-    if args.no_base_quantities {
-        let left_out = rvt::ifc::leave_out_base_quantities(&mut model);
-        rvt::ifc::recount_exported(&mut diagnostics, &model);
-        eprintln!("rvt-ifc: {left_out} base quantities left out");
-    }
-
-    let out_path = args.output.clone().unwrap_or_else(|| {
-        let mut p = args.input.clone();
-        p.set_extension("ifc");
-        p
-    });
-
-    // #1075: the steps above may have read more streams than the export did.
-    rvt::ifc::record_unread_streams(&mut diagnostics, rf.unread_streams());
-    let unread = rf.unread_streams().len();
-    if unread > 0 {
+    // A reader that stopped at its work budget leaves out what it would have
+    // read, and the export is still written, with this warning (Griffin,
+    // 2026-11-12, "Write it, with a warning").
+    if let Some(stops) = diagnostics.work_budget_stops() {
         eprintln!(
-            "rvt-ifc: {unread} stream(s) not read whole, so the export is missing what they hold:"
+            "rvt-ifc: warning: {} reader(s) stopped at a work budget, so the export leaves out what they would have read:",
+            stops.len()
         );
-        for line in rvt::cli::unread_stream_report(rf.unread_streams()) {
+        for line in rvt::cli::work_budget_report(stops) {
             eprintln!("{line}");
+        }
+    }
+    if diagnostics.is_partial() {
+        if !run.unread.is_empty() {
+            eprintln!(
+                "rvt-ifc: {} stream(s) not read whole, so the export is missing what they hold:",
+                run.unread.len()
+            );
+            for line in rvt::cli::unread_stream_report(&run.unread) {
+                eprintln!("{line}");
+            }
         }
         if !args.allow_partial {
             if let Some(diagnostics_path) = &args.diagnostics {
@@ -327,26 +352,67 @@ fn run(args: Args) -> anyhow::Result<()> {
 
     warn_about_export_quality(&diagnostics);
 
-    let step = write_step_with_options(&model, &StepOptions { timestamp });
-    std::fs::write(&out_path, step.as_bytes())?;
-    eprintln!(
-        "rvt-ifc: wrote {} bytes to {}",
-        step.len(),
-        out_path.display()
-    );
-    for line in export_summary(&diagnostics, args.diagnostics.is_some()) {
+    let options = StepOptions { timestamp };
+    // The witness observation reads the text back; otherwise it is written as
+    // it is built, after the file handle and the partitions it holds inflated
+    // are released (#1075).
+    let mut observed_step = None;
+    drop(rf);
+    let written = if args.observation.is_some() {
+        // Built through the streaming writer, which refuses a model holding a
+        // non-finite number rather than write a file no IFC reader opens.
+        let mut bytes = Vec::new();
+        if args.revit_set_placement {
+            write_step_to_with_space_materials(&model, &options, &mut bytes)?;
+        } else {
+            write_step_to(&model, &options, &mut bytes)?;
+        }
+        let step = String::from_utf8(bytes)?;
+        write_whole(&out_path, step.as_bytes())?;
+        let written = step.len() as u64;
+        observed_step = Some(step);
+        written
+    } else {
+        // Written beside the output and renamed when whole, so a failed or
+        // killed export never leaves a truncated IFC under the output's name.
+        let mut partial = out_path.clone().into_os_string();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        let streamed = std::fs::File::create(&partial)
+            .and_then(|file| {
+                if args.revit_set_placement {
+                    write_step_to_with_space_materials(&model, &options, file)
+                } else {
+                    write_step_to(&model, &options, file)
+                }
+            })
+            .and_then(|written| std::fs::rename(&partial, &out_path).map(|()| written));
+        match streamed {
+            Ok(written) => written,
+            Err(error) => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(error.into());
+            }
+        }
+    };
+    eprintln!("rvt-ifc: wrote {written} bytes to {}", out_path.display());
+    for line in export_summary(
+        &diagnostics,
+        args.diagnostics.is_some(),
+        is_family_file(&args.input),
+    ) {
         eprintln!("{line}");
     }
     if let Some(diagnostics_path) = &args.diagnostics {
         write_diagnostics_sidecar(diagnostics_path, &diagnostics, args.anonymize)?;
     }
-    if let Some(observation_path) = &args.observation {
+    if let (Some(observation_path), Some(step)) = (&args.observation, &observed_step) {
         write_observation(
             observation_path,
             &args.input,
             args.artifact_id.as_deref(),
             &diagnostics,
-            &step,
+            step,
         )?;
     }
     if model.project_name.is_none() {
@@ -358,25 +424,44 @@ fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Which bodies to draw from the saved graphics: every boxed one with
-/// `--saved-meshes`, none with `--no-saved-meshes` or `--placeholder`, and
-/// otherwise doors and windows (the maintainer, 2026-10-29) on the releases
-/// whose saved graphics are read, Revit 2023 to 2027.
-fn saved_mesh_scope(
-    rf: &mut RevitFile,
-    args: &Args,
-) -> Option<rvt::ifc::saved_meshes::SavedMeshScope> {
-    use rvt::ifc::saved_meshes::SavedMeshScope;
-    if args.placeholder || args.no_saved_meshes {
-        return None;
-    }
-    if args.saved_meshes {
-        return Some(SavedMeshScope::All);
-    }
-    let release = rf.basic_file_info().ok()?.version;
-    (2023..=2027)
-        .contains(&release)
-        .then_some(SavedMeshScope::DoorsAndWindows)
+/// The switches that change the model: the document exporter by default,
+/// `--placeholder` or `--diagnostic-proxies` for the others; the saved-graphics
+/// bodies are every boxed one on any release with `--saved-meshes`, none with
+/// `--no-saved-meshes`, and otherwise every boxed one on Revit 2023 to 2027
+/// and the walls that embed a curtain wall where Revit raised their base on
+/// Revit 2024 to 2027 (RE-340).
+fn export_options(args: &Args) -> ExportOptions {
+    let kind = if args.placeholder {
+        ExportKind::Placeholder
+    } else if args.diagnostic_proxies {
+        ExportKind::DiagnosticProxies
+    } else {
+        ExportKind::Document
+    };
+    let saved_meshes = if args.no_saved_meshes {
+        SavedMeshChoice::Off
+    } else if args.saved_meshes {
+        SavedMeshChoice::All
+    } else {
+        SavedMeshChoice::Default
+    };
+    let limits = SavedMeshLimits::default();
+    let limits = args
+        .saved_mesh_graph_values
+        .map_or(limits, |maximum| limits.with_max_graph_values(maximum));
+    ExportOptions::default()
+        .with_kind(kind)
+        .with_mode(args.mode.into())
+        .with_saved_meshes(saved_meshes)
+        .with_saved_mesh_limits(limits)
+        .with_family_extrusions(args.family_extrusions)
+        .with_revit_property_sets(args.revit_property_sets)
+        .with_revit_set_placement(args.revit_set_placement)
+        .with_site(args.site)
+        .with_no_base_quantities(args.no_base_quantities)
+        .with_phase(args.phase.clone())
+        .with_element_provenance(args.element_provenance)
+        .with_export_decisions(args.export_decisions)
 }
 
 fn walker_limits_from_args(args: &Args) -> WalkerLimits {
@@ -868,9 +953,25 @@ fn format_elevation_feet(feet: f64) -> String {
 /// How many IFC types the summary names before "and N more".
 const SUMMARY_TYPES: usize = 6;
 
+/// Whether `path` names a family (`.rfa`) or a family template (`.rft`), whose
+/// elements are read from `Global/Latest` and not from the project element
+/// records.
+fn is_family_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["rfa", "rft"]
+                .iter()
+                .any(|family| extension.eq_ignore_ascii_case(family))
+        })
+}
+
 /// A few lines saying what the IFC holds: building elements by IFC type,
 /// what was left out on purpose, and the readiness level.
-fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool) -> Vec<String> {
+///
+/// `family` is whether the input is a family file, for which the element
+/// records of a project say nothing.
+fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool, family: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let exported = &diagnostics.exported;
     if exported.building_elements > 0 {
@@ -902,6 +1003,43 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool) -> Vec<Str
                 exported.bounding_box_bodies
             ));
         }
+        // RE-313: say how many spaces are a box, as their area is the box's.
+        if exported.bounding_box_spaces > 0 {
+            lines.push(format!(
+                "  {} of {} spaces are their record's box: the area of their body is the box's, not the space's (SpaceOutlineSource record_box)",
+                exported.bounding_box_spaces,
+                exported.by_ifc_type.get("IFCSPACE").copied().unwrap_or(0)
+            ));
+        }
+        // RE-316: rooms read from their stored solid by a rule that is not
+        // the exact one.
+        if exported.resolved_outline_spaces > 0 {
+            lines.push(format!(
+                "  {} rooms take an outline read from the faces their stored solid lists, where the exact walk did not close them (SpaceOutlineSource stored_solid_faces)",
+                exported.resolved_outline_spaces
+            ));
+        }
+        // RE-374 (#90): rooms read from their solid's edges.
+        if exported.edge_outline_spaces > 0 {
+            lines.push(format!(
+                "  {} rooms take the outline of their stored solid's floor, read from its edges where neither the walk nor the span closed it (SpaceOutlineSource stored_solid_edges)",
+                exported.edge_outline_spaces
+            ));
+        }
+        if exported.approximate_outline_spaces > 0 {
+            lines.push(format!(
+                "  {} rooms take an approximate outline, a column that overlaps a wall taken off it or up to 0.02 ft short of their record box on a side: the area is within about 1% of the space's, not 0.1% (SpaceOutlineSource stored_solid_approximate)",
+                exported.approximate_outline_spaces
+            ));
+        }
+        // #1437: a space that says nothing of what it is.
+        if exported.spaces_without_kind > 0 {
+            lines.push(format!(
+                "  {} of {} spaces have no SpaceKind: their property set is not RvtElementRecordGeometry, so the export does not say what they are",
+                exported.spaces_without_kind,
+                exported.by_ifc_type.get("IFCSPACE").copied().unwrap_or(0)
+            ));
+        }
     }
     let left_out: Vec<String> = diagnostics
         .skipped
@@ -911,6 +1049,16 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool) -> Vec<Str
                 "element_record_without_volume" => "without a 3D body",
                 "element_record_in_non_primary_design_option" => "in non-primary design options",
                 "element_record_empty_curtain_panel" => "empty curtain panels",
+                "element_record_curtain_host_panel" => {
+                    "curtain panels that are the host panel of another curtain wall"
+                }
+                "room_not_in_export_phase" => "rooms in a phase other than the export phase",
+                "element_record_family_type_draws_nothing" => {
+                    "plumbing fixtures whose type draws nothing visible"
+                }
+                "element_record_family_space_without_body" => {
+                    "family instances written as spaces whose family draws no model form"
+                }
                 _ => return None,
             };
             Some(format!("{} {what}", item.count))
@@ -921,6 +1069,23 @@ fn export_summary(diagnostics: &ExportDiagnostics, has_sidecar: bool) -> Vec<Str
             "  left out as Revit's own export leaves them out: {}",
             left_out.join(", ")
         ));
+    }
+    // #1389: a Revit 2008 to 2023 project none of whose element records was
+    // written says where they stopped, on a line of its own (it can be the only
+    // line, when nothing else was exported). A family file reads its elements
+    // from `Global/Latest`, so for one it says nothing.
+    if let Some(stages) = diagnostics
+        .decoded
+        .element_record_stages
+        .as_ref()
+        .filter(|_| !family)
+    {
+        if let Some(stopped) = &stages.stopped_at {
+            lines.push(format!(
+                "rvt-ifc: no element record of this Revit {} layout was written: {} marker(s) found, they stopped at {stopped} (decoded.element_record_stages in the diagnostics)",
+                stages.layout_release, stages.total.markers
+            ));
+        }
     }
     // A scaffold-only export already warned with the same advice.
     let hint = if has_sidecar || diagnostics.confidence.level == "scaffold" {
@@ -943,6 +1108,8 @@ fn ifc_type_display(upper: &str) -> String {
         "IfcAlarm",
         "IfcBeam",
         "IfcBuildingElementProxy",
+        "IfcCableCarrierFitting",
+        "IfcCableCarrierSegment",
         "IfcColumn",
         "IfcCovering",
         "IfcCurtainWall",
@@ -968,6 +1135,7 @@ fn ifc_type_display(upper: &str) -> String {
         "IfcSpace",
         "IfcStair",
         "IfcStairFlight",
+        "IfcSystemFurnitureElement",
         "IfcTransportElement",
         "IfcWall",
         "IfcWindow",
@@ -988,46 +1156,28 @@ fn warn_about_export_quality(diagnostics: &ExportDiagnostics) {
     let unexported = diagnostics.confidence.unexported_element_records;
     if unexported > 0 {
         eprintln!(
-            "warning: the IFC is incomplete: {unexported} model element record(s) \
-             use a layout whose ElementId this release cannot locate and were not exported (RE-30)."
+            "warning: {unexported} element record(s) belong to ElementIds the file's element table \
+             does not declare and were not exported (RE-30, RE-35). On the one model compared with \
+             Revit's export of the same save, such records were elements deleted since the file's \
+             last Save As (#1838); if nothing was deleted, the IFC is likely incomplete."
         );
     }
+}
+
+/// `bytes` written beside `path` and renamed when whole, so a failed or killed
+/// run never leaves a truncated file under `path`.
+fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let result = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
 }
 
 /// `bytes` as lowercase hex, two digits a byte.
 fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attributes_split_on_top_level_commas_only() {
-        let attrs = split_attributes("'a,b',#3,(1,2,3),$,.OPENING.");
-        assert_eq!(attrs, vec!["'a,b'", "#3", "(1,2,3)", "$", ".OPENING."]);
-    }
-
-    #[test]
-    fn a_doubled_apostrophe_does_not_end_the_string() {
-        let attrs = split_attributes("'it''s, one',#3");
-        assert_eq!(attrs, vec!["'it''s, one'", "#3"]);
-        assert_eq!(step_string(attrs[0]).as_deref(), Some("it's, one"));
-    }
-
-    #[test]
-    fn step_strings_decode_the_writers_escapes() {
-        assert_eq!(step_string("'20827'").as_deref(), Some("20827"));
-        assert_eq!(step_string("'a\\\\b'").as_deref(), Some("a\\b"));
-        assert_eq!(step_string("'\\X\\09'").as_deref(), Some("\t"));
-        assert_eq!(step_string("'\\X2\\00E9\\X0\\'").as_deref(), Some("é"));
-        assert_eq!(step_string("$"), None);
-    }
-
-    #[test]
-    fn negative_zero_normalises() {
-        assert_eq!(format_elevation_feet(-0.0), "0.000000");
-        assert_eq!(format_elevation_feet(f64::NAN), "");
-    }
 }

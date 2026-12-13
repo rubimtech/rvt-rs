@@ -10,7 +10,7 @@ fn corpus_available() -> bool {
         && sample_for_year(2022).exists()
 }
 
-fn load_schema(name: &str) -> Value {
+pub(crate) fn load_schema(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("docs")
         .join("schemas")
@@ -36,7 +36,7 @@ fn command_json(command: &str, args: &[&std::ffi::OsStr]) -> Value {
         .unwrap_or_else(|err| panic!("parse {command} JSON: {err}"))
 }
 
-fn validate(schema: &Value, value: &Value) -> Result<(), String> {
+pub(crate) fn validate(schema: &Value, value: &Value) -> Result<(), String> {
     validate_at(schema, schema, value, "$")
 }
 
@@ -227,6 +227,7 @@ fn checked_in_schemas_are_valid_json_schema_documents() {
         "analyze.schema.json",
         "inspect.schema.json",
         "ifc-compare.schema.json",
+        "rvt-diff-elements.schema.json",
         "schema-table.schema.json",
         "corpus-doctor.schema.json",
     ] {
@@ -329,6 +330,112 @@ fn tier1_elements_cli_validates_decoded_and_counts_schemas() {
     validate(&load_schema("element-counts.schema.json"), &counts)
         .expect("element-counts schema validation");
     assert!(counts["total"].as_u64().is_some());
+}
+
+/// `rvt-ifc --diagnostics` on `model` with the `extra` flags, parsed.
+fn ifc_diagnostics(model: &Path, tag: &str, extra: &[&str]) -> Value {
+    let dir = std::env::temp_dir();
+    let diagnostics_path = dir.join(format!(
+        "rvt-schema-contract-{}-{tag}-diagnostics.json",
+        std::process::id()
+    ));
+    let ifc_path = dir.join(format!(
+        "rvt-schema-contract-{}-{tag}-out.ifc",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_rvt-ifc"))
+        .arg(model)
+        .arg("-o")
+        .arg(&ifc_path)
+        .arg("--diagnostics")
+        .arg(&diagnostics_path)
+        .args(extra)
+        .output()
+        .expect("run rvt-ifc");
+    assert!(
+        output.status.success(),
+        "rvt-ifc failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = serde_json::from_str(
+        &std::fs::read_to_string(&diagnostics_path).expect("read diagnostics JSON"),
+    )
+    .expect("parse diagnostics JSON");
+    let _ = std::fs::remove_file(&diagnostics_path);
+    let _ = std::fs::remove_file(&ifc_path);
+    value
+}
+
+/// #1325: the diagnostics have no `decoded.element_provenance` unless
+/// `rvt-ifc --element-provenance` asks for it, and, asked for, the section
+/// validates against the schema on real output: the committed synthetic
+/// project, and Einhoven (partition element records and native records) when
+/// the project corpus is present.
+#[test]
+fn element_provenance_section_validates_against_the_diagnostics_schema() {
+    let schema = load_schema("export-diagnostics.schema.json");
+    let mut models = vec![(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpus")
+            .join("tier1")
+            .join("architectural-2024")
+            .join("architectural-2024.rvt"),
+        false,
+    )];
+    if let Some(dir) = std::env::var_os("RVT_PROJECT_CORPUS_DIR") {
+        let einhoven = Path::new(&dir).join("Revit_IFC5_Einhoven.rvt");
+        if einhoven.is_file() {
+            models.push((einhoven, true));
+        }
+    }
+    for (index, (model, has_elements)) in models.iter().enumerate() {
+        let without = ifc_diagnostics(model, &format!("off{index}"), &[]);
+        assert!(
+            without["decoded"].get("element_provenance").is_none(),
+            "{}: the diagnostics list element provenance unasked",
+            model.display()
+        );
+        let with = ifc_diagnostics(model, &format!("on{index}"), &["--element-provenance"]);
+        validate(&schema, &with).expect("element provenance schema validation");
+        let table = &with["decoded"]["element_provenance"];
+        assert!(table.is_object(), "{}: no table", model.display());
+        assert!(table["by_carrier"].is_object(), "{table}");
+        if *has_elements {
+            assert!(
+                table["elements"]
+                    .as_object()
+                    .is_some_and(|elements| !elements.is_empty()),
+                "{}: no element listed",
+                model.display()
+            );
+        }
+        // #1326: the same for the log of per-element decisions.
+        assert!(
+            without.get("export_decisions").is_none(),
+            "{}: the diagnostics list decisions unasked",
+            model.display()
+        );
+        let with = ifc_diagnostics(model, &format!("log{index}"), &["--export-decisions"]);
+        validate(&schema, &with).expect("export decisions schema validation");
+        let log = &with["export_decisions"];
+        assert!(log.is_object(), "{}: no log", model.display());
+        assert!(log["reasons"].is_object() && log["entries"].is_array());
+        if *has_elements {
+            assert!(
+                log["entries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty()),
+                "{}: no decision listed",
+                model.display()
+            );
+        }
+        assert!(
+            with["decoded"].get("element_provenance").is_none(),
+            "{}: the table comes with the log",
+            model.display()
+        );
+    }
 }
 
 /// The CLIs whose JSON had no contract (#873, S2), on the tier-1 synthetic
@@ -443,6 +550,94 @@ fn tier1_report_clis_validate_against_their_schemas() {
     let compare: Value = serde_json::from_str(&text).expect("parse the comparison report");
     validate(&load_schema("ifc-compare.schema.json"), &compare)
         .expect("ifc-compare schema validation");
+
+    // rvt-diff --elements (#1843): a file against itself changes nothing,
+    // and between two projects every element of each is counted once.
+    let elements = |left: &Path, right: &Path| -> Value {
+        let report = std::env::temp_dir().join(format!(
+            "rvt-diff-elements-contract-{}.json",
+            std::process::id()
+        ));
+        let output = Command::new(env!("CARGO_BIN_EXE_rvt-diff"))
+            .arg("--elements")
+            .arg(left)
+            .arg(right)
+            .arg("--json")
+            .arg(&report)
+            .output()
+            .expect("run rvt-diff --elements");
+        assert!(
+            output.status.success(),
+            "rvt-diff --elements failed\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(&report).expect("read the element comparison");
+        let _ = std::fs::remove_file(&report);
+        let value: Value = serde_json::from_str(&text).expect("parse the element comparison");
+        validate(&load_schema("rvt-diff-elements.schema.json"), &value)
+            .expect("rvt-diff-elements schema validation");
+        value
+    };
+    let count = |value: &Value, key: &str| -> u64 {
+        value[key].as_array().map_or_else(
+            || value[key].as_u64().unwrap_or(0),
+            |items| items.len() as u64,
+        )
+    };
+    let same = elements(fixture.as_path(), fixture.as_path());
+    assert_eq!(
+        (
+            count(&same, "added"),
+            count(&same, "removed"),
+            count(&same, "changed")
+        ),
+        (0, 0, 0),
+        "a file against itself: {same}"
+    );
+    assert_eq!(count(&same, "unchanged"), count(&same, "left_elements"));
+    assert_eq!(
+        (
+            same["set_aside"]["left"].as_u64(),
+            same["set_aside"]["right"].as_u64()
+        ),
+        (Some(0), Some(0)),
+        "a tier-1 export writes no GlobalId twice: {same}"
+    );
+    let mep = root.join("corpus/tier1/mep-2024/mep-2024.rvt");
+    let other = elements(fixture.as_path(), mep.as_path());
+    let in_both = count(&other, "changed") + count(&other, "unchanged");
+    let set_aside = |side: &str| other["set_aside"][side].as_u64().unwrap_or(u64::MAX);
+    assert_eq!(
+        count(&other, "left_elements"),
+        count(&other, "removed") + in_both + set_aside("left"),
+        "every element of the first file is removed, changed, unchanged or set aside: {other}"
+    );
+    assert_eq!(
+        count(&other, "right_elements"),
+        count(&other, "added") + in_both + set_aside("right"),
+        "every element of the second file is added, changed, unchanged or set aside: {other}"
+    );
+
+    // --redact scrubs an error that names a file under a user's folder too.
+    // Built from parts: the PII guard rejects a home path written out in full.
+    let (root, separator) = if cfg!(windows) {
+        ("C:", "\\")
+    } else {
+        ("", "/")
+    };
+    let missing = [root, "Users", "alice-redact-contract", "missing.rvt"].join(separator);
+    let failed = Command::new(env!("CARGO_BIN_EXE_rvt-diff"))
+        .args(["--elements", "--redact"])
+        .arg(&missing)
+        .arg(fixture.as_path())
+        .output()
+        .expect("run rvt-diff --elements --redact on a missing file");
+    assert!(!failed.status.success(), "a missing file must fail");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !stderr.contains("alice-redact-contract") && stderr.contains("<redacted>"),
+        "--redact left a user name in the error: {stderr}"
+    );
 }
 
 #[test]

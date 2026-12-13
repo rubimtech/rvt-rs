@@ -1,9 +1,9 @@
 //! `rvt-gltf` — convert a Revit file to a glTF 2.0 binary (.glb).
 //!
-//! The command-line front end of `rvt::ifc::gltf`. Reads `src`, runs the
-//! `RvtDocExporter` to produce an `IfcModel` (project metadata +
-//! whatever per-element info the walker can resolve), then emits
-//! the glb via `ifc::gltf::model_to_glb`.
+//! The command-line front end of `rvt::ifc::gltf`. Reads `src`, runs
+//! `ifc::run_export` (the build `rvt-ifc` runs) to produce an `IfcModel`
+//! (project metadata + whatever per-element info the walker can resolve),
+//! then emits the glb via `ifc::gltf::model_to_glb`.
 //!
 //! Usage:
 //!
@@ -15,7 +15,9 @@
 
 use clap::Parser;
 use rvt::RevitFile;
-use rvt::ifc::{ExportQualityMode, RvtDocExporter, gltf::model_to_glb};
+use rvt::ifc::{
+    ExportOptions, SavedMeshChoice, gltf::model_to_glb, run_export_with_limits_and_control,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,7 +32,8 @@ use std::process::ExitCode;
         rvt-gltf model.rvt -o viewer/model.glb --verbose\n\n\
         Exit status 3: a resource limit kept part of the file from being read, so\n\
         no glb was written. Re-run with --large-model, or --allow-partial to write\n\
-        it anyway."
+        it anyway. A reader that stopped at its work budget is a warning: the glb\n\
+        is written."
 )]
 struct Cli {
     /// Revit file to convert (.rvt / .rfa / .rte / .rft).
@@ -55,13 +58,18 @@ struct Cli {
 
     /// Draw every element whose body would be its record's bounding box
     /// (furniture, fixtures, equipment and the rest) from the mesh Revit
-    /// saved for display (#255). Doors and windows are drawn so by default
-    /// on Revit 2023 to 2027. Slower on large files.
+    /// saved for display (#255), on any release. This is the default on Revit
+    /// 2023 to 2027, so the switch changes only Revit 2015 to 2022 files
+    /// (RE-342). The walls that embed a curtain wall are drawn so on Revit
+    /// 2024 to 2027 where Revit raised their base (RE-340).
     #[arg(long, conflicts_with = "no_saved_meshes")]
     saved_meshes: bool,
 
-    /// Keep doors and windows as their record's bounding box instead of the
-    /// mesh Revit saved for them.
+    /// Keep every element as its record's bounding box, and the walls that
+    /// embed a curtain wall as their record's body, instead of the mesh Revit
+    /// saved for them. Reading every box's saved graphics takes 1.04 to 1.92 times
+    /// the time and 1.04 to 1.69 times the peak memory of 0.17.0 on Autodesk's
+    /// samples of Revit 2023 to 2027 (#1191, #1694).
     #[arg(long)]
     no_saved_meshes: bool,
 
@@ -77,8 +85,9 @@ struct Cli {
     max_stream_bytes: Option<u64>,
 
     /// Maximum inflated bytes of one compressed member (default 256 MiB). The
-    /// members of one stream may inflate to this or 1 GiB together,
-    /// whichever is larger.
+    /// members of one stream may inflate to this or, whichever is larger,
+    /// 16 times their stored size, at least 1 GiB and at most 4 GiB (1 GiB
+    /// on a 32-bit build).
     #[arg(long, value_name = "BYTES")]
     max_inflate_bytes: Option<usize>,
 
@@ -137,7 +146,7 @@ fn resolve_paths(
     let output = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| input.with_extension(extension));
-    if output == input {
+    if rvt::cli::same_file(&output, &input) {
         return Err(format!(
             "refusing to overwrite the input {}; pass -o <path>",
             input.display()
@@ -169,40 +178,53 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     } else {
         rvt::control::WalkerControl::new()
     };
-    let mut model = RvtDocExporter
-        .export_with_mode_limits_and_control(
-            &mut rf,
-            ExportQualityMode::Scaffold,
-            walker_limits,
-            &control,
-        )
-        .map_err(|e| format!("export {}: {e}", input.display()))?;
-    let scope = if cli.no_saved_meshes {
-        None
+    let saved_meshes = if cli.no_saved_meshes {
+        SavedMeshChoice::Off
     } else if cli.saved_meshes {
-        Some(rvt::ifc::saved_meshes::SavedMeshScope::All)
+        SavedMeshChoice::All
     } else {
-        // Doors and windows by default (the maintainer, 2026-10-29), on the
-        // releases whose saved graphics are read.
-        rf.basic_file_info()
-            .ok()
-            .filter(|info| (2023..=2027).contains(&info.version))
-            .map(|_| rvt::ifc::saved_meshes::SavedMeshScope::DoorsAndWindows)
+        SavedMeshChoice::Default
     };
-    if let Some(scope) = scope {
-        if let Err(e) =
-            rvt::ifc::saved_meshes::attach_scoped_with_control(&mut rf, &mut model, scope, &control)
-        {
-            eprintln!("rvt-gltf: saved graphics not read, bodies unchanged: {e}");
+    let run = run_export_with_limits_and_control(
+        &mut rf,
+        &ExportOptions::default().with_saved_meshes(saved_meshes),
+        walker_limits,
+        &control,
+    )
+    .map_err(|e| format!("export {}: {e}", input.display()))?;
+    // The saved graphics only improve bodies: when they cannot be read, the
+    // glb is written with the bodies it has, and says so. A project whose last
+    // phase holds no room has the rooms of an earlier phase (#1359), and says
+    // so too.
+    for note in run
+        .notes
+        .iter()
+        .filter(|note| note.skipped().is_some() || note.is_room_phase_fallback())
+    {
+        eprintln!("rvt-gltf: {note}");
+    }
+    let model = run.model;
+    // A reader that stopped at its work budget leaves out what it would have
+    // read, and the model is still written, with this warning (Griffin,
+    // 2026-11-12, "Write it, with a warning").
+    if let Some(stops) = run.diagnostics.work_budget_stops() {
+        eprintln!(
+            "rvt-gltf: warning: {} reader(s) stopped at a work budget, so the model leaves out what they would have read:",
+            stops.len()
+        );
+        for line in rvt::cli::work_budget_report(stops) {
+            eprintln!("{line}");
         }
     }
-    let unread = rf.unread_streams().len();
-    if unread > 0 {
-        eprintln!(
-            "rvt-gltf: {unread} stream(s) not read whole, so the model is missing what they hold:"
-        );
-        for line in rvt::cli::unread_stream_report(rf.unread_streams()) {
-            eprintln!("{line}");
+    if run.diagnostics.is_partial() {
+        if !run.unread.is_empty() {
+            eprintln!(
+                "rvt-gltf: {} stream(s) not read whole, so the model is missing what they hold:",
+                run.unread.len()
+            );
+            for line in rvt::cli::unread_stream_report(&run.unread) {
+                eprintln!("{line}");
+            }
         }
         if !cli.allow_partial {
             return Err(Failure::PartialRead);

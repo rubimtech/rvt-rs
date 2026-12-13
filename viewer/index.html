@@ -11,7 +11,7 @@
       closes. See docs/viewer-privacy-posture.md.
     -->
     <meta http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' blob:;" />
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' blob:;" />
     <title>rvt-rs · client-side Revit viewer</title>
     <link rel="stylesheet" href="/src/tokens.css" />
     <link rel="stylesheet" href="/src/styles.css" />
@@ -119,26 +119,36 @@
           </div>
         </div>
         <!--
-          Loading treatment. Visually indeterminate (no fake percentage —
-          the decoder cannot report one), but it carries elapsed seconds
-          and a size-derived expectation so a long decode reads as work,
-          not as a hang. aria-hidden because #status already announces
-          every worker step on the same polite channel.
+          Loading treatment. The bar sweeps until the decoder reports a stage
+          with a count (rvt::control::Stage, #1195), then fills with that
+          stage's own progress and names it; the elapsed seconds and the
+          size-derived expectation stay as the fallback before the first
+          report. A file likely to need more memory than a tab has says so
+          here before the decode. aria-hidden because #status already
+          announces every stage on the same polite channel.
         -->
         <div id="load-overlay" class="hidden" aria-hidden="true">
           <div class="load-card">
             <div id="load-step">Opening file</div>
-            <div class="sweep-rail"></div>
+            <div
+              id="load-rail"
+              class="sweep-rail"
+              role="progressbar"
+              aria-label="Decoding progress"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            ></div>
             <div id="load-metrics">
               <span id="load-elapsed">0 s elapsed</span>
               <span id="load-hint"></span>
             </div>
+            <div id="load-warning" class="hidden" role="note"></div>
             <div class="load-privacy">Parsed in this tab. Nothing is uploaded.</div>
           </div>
         </div>
         <div id="scaffold-note" class="hidden">
           <div class="note-card" role="note">
-            <div class="note-title">Nothing to draw</div>
+            <div class="note-title" id="scaffold-note-title">Nothing to draw</div>
             <p id="scaffold-note-body"></p>
             <div class="note-actions">
               <button class="note-btn" id="show-real-projects" type="button">
@@ -156,6 +166,16 @@
       <aside id="sidebar-right" aria-label="File status and element details">
         <h2>File status</h2>
         <div class="status-panel" id="status-panel" aria-live="polite"></div>
+        <label class="option-toggle" id="saved-meshes-toggle">
+          <input id="saved-meshes" type="checkbox" checked aria-describedby="saved-meshes-hint" />
+          Draw family instances from saved meshes
+        </label>
+        <p class="option-hint" id="saved-meshes-hint">For Revit 2023 to 2027 files, as rvt-ifc does: every element Revit saved a mesh for, doors and windows among them. Off keeps each one's bounding box and uses less memory. Changing this reopens the open file.</p>
+        <label class="option-toggle hidden" id="export-phase-field" for="export-phase">
+          <span>Phase</span>
+          <select class="mode-select" id="export-phase" aria-describedby="export-phase-hint"></select>
+        </label>
+        <p class="option-hint hidden" id="export-phase-hint">The phase the model and its exports show, as rvt-ifc --phase chooses it; the last is the default. An element that does not exist in the phase, and a room whose own phase is not it, are left out. Where the last phase holds no room, the default shows the rooms of the latest phase that holds any; choosing a phase other than the default shows exactly that phase. Changing this reopens the open file.</p>
         <button class="side-btn" id="download-diagnostics" disabled type="button" aria-label="Download diagnostics JSON with the project's names replaced" title="The diagnostics with the file, project, level and material names replaced, so they can be posted publicly">Download diagnostics</button>
         <details id="diagnostics-details">
           <summary>Diagnostics details</summary>
@@ -168,7 +188,7 @@
             inspect decoded elements → choose an IFC bar (scaffold is honest for synthetics) →
             export only after checking the quality label → download diagnostics for partial
             exports. Typed elements come from Revit 2023, 2024 and 2025 projects, and
-            experimentally from Revit 2015 to 2022, 2026 and 2027 projects; other files export a
+            experimentally from Revit 2008 to 2022, 2026 and 2027 projects; other files export a
             scaffold.
           </div>
         </details>
@@ -190,7 +210,7 @@
           </details>
           <details class="support-row">
             <summary class="k">IFC now</summary>
-            <span class="v">Revit 2024 and 2025 projects export walls, doors, windows, columns, slabs, roofs, ceilings, stairs, railings, rooms, curtain-wall parts, furniture, casework, lighting and plumbing fixtures, equipment, ducts, pipes, structural framing and foundations, and site elements, each under the ElementId and, for family instances, the Family:Type name Revit's own export gives it. Bodies are bounding boxes, refined to sketched outlines for slabs, roofs and stair landings, roof planes along their slopes, trimmed runs for walls, beams along their axes, cylinders for pipes, and treads and risers for stair flights, spiral ones included. Revit 2023 projects export typed elements too, and Revit 2015 to 2022, 2026 and 2027 projects experimentally; other files export a valid scaffold. The typed / geometry / strict bars refuse a file that does not meet them.</span>
+            <span class="v">Revit 2024 and 2025 projects export walls, doors, windows, columns, slabs, roofs, ceilings, stairs, railings, rooms, curtain-wall parts, furniture, casework, lighting and plumbing fixtures, equipment, ducts, pipes, structural framing and foundations, and site elements, each under the ElementId and, for family instances, the Family:Type name Revit's own export gives it. Bodies are bounding boxes, refined to sketched outlines for slabs, roofs and stair landings, roof planes along their slopes, trimmed runs for walls, beams along their axes, cylinders for pipes, and treads and risers for stair flights, spiral ones included; doors and windows are drawn from the meshes Revit saved for them where those decode whole. Revit 2023 projects export typed elements too, and Revit 2008 to 2022, 2026 and 2027 projects experimentally; other files export a valid scaffold. The typed / geometry / strict bars refuse a file that does not meet them.</span>
           </details>
           <details class="support-row">
             <summary class="k">3-D view</summary>
@@ -202,7 +222,7 @@
           </details>
           <details class="support-row">
             <summary class="k">Not ready</summary>
-            <span class="v">Element records outside Revit 2023 to 2025, which export only experimentally; true element geometry beyond bounding boxes and sketched outlines for most categories; most parameters; layer sets for elements drawn whole or sloped; some elements Revit's own export leaves out, such as opening-cut families and curtain panels with no resolved type, which rvt-rs still exports; phase filtering; and semantic Revit editing.</span>
+            <span class="v">Element records outside Revit 2023 to 2025, which export only experimentally; true element geometry beyond bounding boxes and sketched outlines for most categories; most parameters; layer sets for elements drawn whole or sloped; some elements Revit's own export leaves out, such as opening-cut families and curtain panels with no resolved type, which rvt-rs still exports; and semantic Revit editing.</span>
           </details>
           <a class="support-link" href="https://github.com/DrunkOnJava/rvt-rs/blob/main/docs/supported-profile.md">
             Profile details
@@ -218,6 +238,7 @@
           </a>
         </div>
         <h2>Element info</h2>
+        <div id="info-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="info">Select an element in the 3-D view or scene tree (Enter / Space on a tree row). Double-click it or press F to zoom to it.</div>
         <h2>Schedule</h2>
         <div id="schedule-summary">
@@ -231,8 +252,8 @@
             Open a file to see the element breakdown.
           </div>
           <div id="schedule-groups" class="schedule-groups"></div>
-          <button class="side-btn" id="download-schedule" disabled type="button" aria-label="Download element schedule CSV" title="Every decoded element: type, level, material, placement, size, host. Opens in Excel, Sheets or LibreOffice.">Download element schedule (CSV)</button>
-          <button class="side-btn" id="download-rooms" disabled type="button" aria-label="Download room schedule CSV" title="Every decoded room: number, name, level.">Download room schedule (CSV)</button>
+          <button class="side-btn" id="download-schedule" disabled type="button" aria-label="Download element schedule CSV" title="Every element the IFC export writes: type, level, material, placement, size, host. Opens in Excel, Sheets or LibreOffice.">Download element schedule (CSV)</button>
+          <button class="side-btn" id="download-rooms" disabled type="button" aria-label="Download room schedule CSV" title="Every space the IFC export writes (rooms, Areas and family instances written as spaces): number, name, level, area and kind.">Download room schedule (CSV)</button>
         </div>
       </aside>
     </div>

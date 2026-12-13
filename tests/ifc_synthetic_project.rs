@@ -7,10 +7,12 @@
 //! validates the emitted STEP file against IFC4 structural
 //! requirements.
 //!
-//! The output is optionally written to
-//! `tests/fixtures/synthetic-project.ifc` when the `DUMP_IFC`
-//! environment variable is set — useful for opening in BlenderBIM
-//! / IfcOpenShell to verify the file renders as expected.
+//! The output, written at a fixed timestamp, goes to
+//! `$CARGO_TARGET_TMPDIR/synthetic-fixtures/synthetic-project.ifc`
+//! (`common::write_synthetic_output`), where CI validates it with
+//! IfcOpenShell; `tests/fixtures/synthetic-project.ifc`, the viewer's
+//! download copy, is refreshed from it at each release. Setting `DUMP_IFC`
+//! rewrites that copy.
 //!
 //! # What gets emitted
 //!
@@ -33,7 +35,10 @@ use rvt::ifc::MaterialInfo;
 use rvt::ifc::from_decoded::{
     slab_extrusion, wall_extrusion, wall_property_set, window_property_set,
 };
+use rvt::ifc::step_writer::{StepOptions, write_step_with_options};
 use rvt::ifc::{BuilderOptions, ElementInput, Storey, build_ifc_model, write_step};
+
+mod common;
 use rvt::walker::{DecodedElement, InstanceField};
 
 fn mk_decoded(class: &str) -> DecodedElement {
@@ -290,7 +295,10 @@ fn synthetic_project_emits_valid_ifc4() {
             MaterialInfo {
                 name: "Concrete".into(),
                 color_packed: Some(0x00AAAAAA), // light grey
-                transparency: Some(0.0),
+                // Not read, as a decoded material's can be: the surface style
+                // leaves it unset, and CI's IfcOpenShell job validates that
+                // (#1820).
+                transparency: None,
             },
             // material_index 1: windows
             MaterialInfo {
@@ -304,6 +312,12 @@ fn synthetic_project_emits_valid_ifc4() {
 
     let model = build_ifc_model(&inputs, opts);
     let step = write_step(&model);
+    let fixture = write_step_with_options(
+        &model,
+        &StepOptions {
+            timestamp: Some(common::SYNTHETIC_FIXTURE_TIMESTAMP),
+        },
+    );
 
     // --- Optional: dump to a fixture file when asked, before any check ---
     if std::env::var("DUMP_IFC").is_ok() {
@@ -312,7 +326,7 @@ fn synthetic_project_emits_valid_ifc4() {
             .join("fixtures");
         std::fs::create_dir_all(&out_dir).expect("fixtures dir");
         let out_path = out_dir.join("synthetic-project.ifc");
-        std::fs::write(&out_path, &step).expect("write ifc");
+        std::fs::write(&out_path, &fixture).expect("write ifc");
         eprintln!("wrote {}", out_path.display());
     }
 
@@ -414,6 +428,17 @@ fn synthetic_project_emits_valid_ifc4() {
     );
     assert!(step.contains("Concrete"), "concrete material name");
     assert!(step.contains("Glass - Tinted"), "glass material name");
+    // Concrete's transparency was not read: unset, not opaque (#1820). Glass's
+    // was, and is written as read.
+    assert_eq!(
+        step.matches(",$,$,$,$,$,$,$,.FLAT.)").count(),
+        1,
+        "one surface style with its transparency unset"
+    );
+    assert!(
+        step.contains(",0.600000,$,$,$,$,$,$,.FLAT.)"),
+        "glass's transparency as read"
+    );
 
     // --- Property sets attached to wall + window ---
     // North Wall carries RvtWall (BaseOffset, TopOffset,
@@ -526,11 +551,12 @@ fn synthetic_project_emits_valid_ifc4() {
         step.contains(",3.048000,0.203200)"),
         "E/W wall profile dims missing (10' × 8\")"
     );
+
+    common::write_synthetic_output("synthetic-project.ifc", &fixture);
 }
 
 #[test]
 fn synthetic_project_is_byte_stable_under_fixed_timestamp() {
-    use rvt::ifc::step_writer::{StepOptions, write_step_with_options};
     let wall = mk_decoded("Wall");
     let inputs = vec![ElementInput {
         decoded: &wall,

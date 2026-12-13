@@ -15,11 +15,14 @@
 //!   overlap at their joins;
 //! - a circle is a 24-gon around it, and a revolution turns in 24 steps per
 //!   full turn;
-//! - a profile that does not triangulate draws its bounding rectangle.
+//! - a profile that does not triangulate draws its bounding rectangle (a
+//!   solid the export writes from a plan takes no such shape: see
+//!   [`exact_section`]).
 
 use super::entities::{
     Extrusion, IfcBooleanOp, IfcEntity, ProfileDef, RepresentationMap, SolidShape,
 };
+use crate::vector_math::{cross as cross3, dot, sub};
 
 /// A profile point, feet.
 pub type Point2 = (f64, f64);
@@ -31,7 +34,8 @@ pub type Ring = Vec<Point2>;
 pub const CIRCLE_SEGMENTS: usize = 24;
 
 /// Points a profile may have, holes included, and still be triangulated.
-/// Past it the profile draws its bounding rectangle.
+/// Past it [`section`] draws the profile's bounding rectangle and
+/// [`exact_section`] returns `None`.
 pub const MAX_TRIANGULATED_POINTS: usize = 2048;
 
 /// A triangle mesh. Triangles wind counter-clockwise seen from outside.
@@ -135,7 +139,7 @@ fn same(a: Point2, b: Point2) -> bool {
     (a.0 - b.0).abs() <= 1e-9 && (a.1 - b.1).abs() <= 1e-9
 }
 
-fn signed_area(ring: &[Point2]) -> f64 {
+pub(crate) fn signed_area(ring: &[Point2]) -> f64 {
     let n = ring.len();
     (0..n)
         .map(|i| {
@@ -344,7 +348,56 @@ pub struct Section {
 /// cannot be joined drops out, and a profile that still does not
 /// triangulate (or has more than [`MAX_TRIANGULATED_POINTS`]) becomes its
 /// bounding rectangle, so the section is never smaller than the profile.
+/// That is a drawing rule for the viewer and the plan; a solid written into
+/// the IFC takes [`exact_section`].
 pub fn section(outer: &[Point2], holes: &[Ring]) -> Option<Section> {
+    build_section(outer, holes, false)
+}
+
+/// [`section`] only where it is the profile itself: `None` where a hole
+/// would drop out or the profile would become its bounding rectangle. The
+/// solids the export writes from a plan (a sloped slab, a roof drawn along
+/// its planes, a wall's base along a footing's top) take this, so where the
+/// plan does not triangulate the element keeps the body its caller falls
+/// back to, rather than a box or a slab with its holes filled (#1947).
+pub fn exact_section(outer: &[Point2], holes: &[Ring]) -> Option<Section> {
+    build_section(outer, holes, true)
+}
+
+/// Absolute slack on [`covers_plan`]'s area test, square feet; the relative
+/// slack is 1e-9 of the plan's area.
+const COVERED_AREA_TOLERANCE_SQUARE_FEET: f64 = 1e-6;
+
+/// Whether `triangles` over `points` cover the area inside `outer` less
+/// `holes`: a bridge that crosses an edge, or a hole outside the outer ring,
+/// can still ear-clip, and gives another area. The same test the wall-top
+/// pass makes of its rings (#1947).
+fn covers_plan(
+    points: &[Point2],
+    triangles: &[[u32; 3]],
+    outer: &[Point2],
+    holes: &[Ring],
+) -> bool {
+    let expected = signed_area(outer).abs()
+        - holes
+            .iter()
+            .map(|hole| signed_area(hole).abs())
+            .sum::<f64>();
+    let drawn: f64 = triangles
+        .iter()
+        .map(|&[a, b, c]| {
+            let corner = |i: u32| points.get(i as usize).copied();
+            match (corner(a), corner(b), corner(c)) {
+                (Some(a), Some(b), Some(c)) => signed_area(&[a, b, c]).abs(),
+                _ => f64::INFINITY,
+            }
+        })
+        .sum();
+    expected > 0.0
+        && (drawn - expected).abs() <= COVERED_AREA_TOLERANCE_SQUARE_FEET + 1e-9 * expected
+}
+
+fn build_section(outer: &[Point2], holes: &[Ring], exact: bool) -> Option<Section> {
     let mut outer = clean(outer)?;
     if signed_area(&outer) < 0.0 {
         outer.reverse();
@@ -361,9 +414,14 @@ pub fn section(outer: &[Point2], holes: &[Ring]) -> Option<Section> {
         .collect();
     let points = outer.len() + holes.iter().map(|h| h.len() + 2).sum::<usize>();
     if points <= MAX_TRIANGULATED_POINTS && !crosses_itself(&outer) {
+        if exact && holes.iter().any(|h| crosses_itself(h)) {
+            return None;
+        }
         let holes: Vec<Ring> = holes.into_iter().filter(|h| !crosses_itself(h)).collect();
         if let Some(poly) = bridge_holes(outer.clone(), holes.clone()) {
-            if let Some(triangles) = ear_clip(&poly) {
+            if let Some(triangles) = ear_clip(&poly)
+                .filter(|triangles| !exact || covers_plan(&poly, triangles, &outer, &holes))
+            {
                 let mut rings = vec![outer];
                 rings.extend(holes);
                 return Some(Section {
@@ -373,13 +431,21 @@ pub fn section(outer: &[Point2], holes: &[Ring]) -> Option<Section> {
                 });
             }
         }
-        if let Some(triangles) = ear_clip(&outer) {
+        if exact && !holes.is_empty() {
+            return None;
+        }
+        if let Some(triangles) = ear_clip(&outer)
+            .filter(|triangles| !exact || covers_plan(&outer, triangles, &outer, &[]))
+        {
             return Some(Section {
                 rings: vec![outer.clone()],
                 cap_points: outer,
                 cap_triangles: triangles,
             });
         }
+    }
+    if exact {
+        return None;
     }
     let rectangle = bounding_rectangle(&outer);
     Some(Section {
@@ -656,8 +722,37 @@ pub fn sloped_slab_mesh(
     if !(thickness.is_finite() && thickness > 0.0) {
         return None;
     }
-    let section = section(outer, holes)?;
+    let section = exact_section(outer, holes)?;
     let mesh = prism(&section, |p, t| [p.0, p.1, bottom(p) + t * thickness]);
+    mesh.vertices
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(mesh)
+}
+
+/// A solid over the plan area inside `outer` and outside `holes` between the
+/// surfaces `bottom(point)` and `top(point)`, with upright sides (#1384): a
+/// wall whose base follows the top of the footing it stands on. `None`
+/// unless `top` lies above `bottom` at every vertex of the plan.
+pub fn between_surfaces_mesh(
+    outer: &[Point2],
+    holes: &[Ring],
+    bottom: impl Fn(Point2) -> f64,
+    top: impl Fn(Point2) -> f64,
+) -> Option<Mesh> {
+    let section = exact_section(outer, holes)?;
+    let rises = section
+        .cap_points
+        .iter()
+        .all(|&p| top(p) - bottom(p) > 1e-9);
+    if !rises {
+        return None;
+    }
+    let mesh = prism(&section, |p, t| {
+        let low = bottom(p);
+        [p.0, p.1, low + t * (top(p) - low)]
+    });
     mesh.vertices
         .iter()
         .flatten()
@@ -683,6 +778,10 @@ pub const MAX_ENVELOPE_PLANES: usize = 32;
 /// segments it draws: past either it draws nothing, which bounds the work
 /// and memory a hostile sketch can ask for.
 pub const MAX_ENVELOPE_PIECES: usize = 1 << 16;
+
+/// Most points those pieces hold in all: sixteen a piece at the piece cap,
+/// where a convex piece of a roof's plan has a handful.
+pub const MAX_ENVELOPE_POINTS: usize = 16 * MAX_ENVELOPE_PIECES;
 
 /// The point where the segment `p`–`q` crosses the line `f = 0`, from the
 /// values `fp` and `fq` of `f` at its ends. The ends are taken in a fixed
@@ -740,14 +839,32 @@ pub fn envelope_slab_mesh(
     undersides: &[(PlanPlane, f64)],
     domains: &[Vec<PlanPlane>],
 ) -> Option<Mesh> {
+    envelope_slab_mesh_split(outer, holes, tops, undersides, domains, None)
+}
+
+/// [`envelope_slab_mesh`] with the underside's planes counting within
+/// `bottom_domains`, where given, rather than the same domains as the top's
+/// (RE-307): where each plane's top lies a different height above its
+/// underside, the lines where the tops meet and the lines where the
+/// undersides meet differ, and so do the wedges each surface is cut into.
+pub(super) fn envelope_slab_mesh_split(
+    outer: &[Point2],
+    holes: &[Ring],
+    tops: &[PlanPlane],
+    undersides: &[(PlanPlane, f64)],
+    domains: &[Vec<PlanPlane>],
+    bottom_domains: Option<&[Vec<PlanPlane>]>,
+) -> Option<Mesh> {
     if tops.is_empty()
         || tops.len() != undersides.len()
         || tops.len() != domains.len()
+        || bottom_domains.is_some_and(|b| b.len() != tops.len())
         || tops.len() > MAX_ENVELOPE_PLANES
     {
         return None;
     }
-    let section = section(outer, holes)?;
+    let bottom_domains = bottom_domains.unwrap_or(domains);
+    let section = exact_section(outer, holes)?;
     let difference = |p: PlanPlane, q: PlanPlane| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let mut lines: Vec<PlanPlane> = Vec::new();
     for (i, &p) in tops.iter().enumerate() {
@@ -762,17 +879,22 @@ pub fn envelope_slab_mesh(
         );
     }
     lines.extend(domains.iter().flatten().copied());
+    if !std::ptr::eq(bottom_domains, domains) {
+        lines.extend(bottom_domains.iter().flatten().copied());
+    }
     lines.retain(|l| l[0].hypot(l[1]) > ENVELOPE_SPLIT_EPS);
-    let covers = |i: usize, p: Point2| domains[i].iter().all(|&d| plane_at(d, p) >= -1e-7);
+    let covers_in = |dom: &[Vec<PlanPlane>], i: usize, p: Point2| {
+        dom[i].iter().all(|&d| plane_at(d, p) >= -1e-7)
+    };
     let top = |p: Point2| {
         (0..tops.len())
-            .filter(|&i| covers(i, p))
+            .filter(|&i| covers_in(domains, i, p))
             .map(|i| plane_at(tops[i], p))
             .fold(f64::INFINITY, f64::min)
     };
     let bottom = |p: Point2| {
         (0..undersides.len())
-            .filter(|&i| covers(i, p))
+            .filter(|&i| covers_in(bottom_domains, i, p))
             .map(|i| plane_at(undersides[i].0, p).max(undersides[i].1))
             .fold(f64::INFINITY, f64::min)
     };
@@ -807,7 +929,13 @@ pub fn envelope_slab_mesh(
             })
             .filter(|poly| poly.len() >= 3 && signed_area(poly).abs() > 1e-12)
             .collect();
-        if pieces.len() > MAX_ENVELOPE_PIECES {
+        // A split whose other half is a sliver adds two points to a piece and
+        // no piece, so the count alone let a crafted sketch reach 8,000 points
+        // a piece at the cap (#1845). Summing them costs what the split did.
+        if pieces.len() > MAX_ENVELOPE_PIECES
+            || pieces.iter().map(Vec::len).sum::<usize>() > MAX_ENVELOPE_POINTS
+        {
+            crate::budget::stopped("envelope_pieces");
             return None;
         }
     }
@@ -849,6 +977,7 @@ pub fn envelope_slab_mesh(
             cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
             sides += cuts.len() - 1;
             if sides > MAX_ENVELOPE_PIECES {
+                crate::budget::stopped("envelope_pieces");
                 return None;
             }
             let at = |t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
@@ -1011,20 +1140,80 @@ pub fn layered_extrusion_meshes(
     Some(meshes)
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+/// A stepped wall's body (RE-320): a [`SolidShape::Compound`] of the wall's
+/// plan to a height and pieces of that plan standing on it, cut into its
+/// layers like [`layered_extrusion_meshes`] cuts an extrusion. The layers are
+/// laid across the first item's plan, and every piece is clipped to them.
+/// `None` for any other shape.
+pub fn layered_stepped_meshes(
+    shape: &SolidShape,
+    exterior: [f64; 2],
+    widths: &[f64],
+) -> Option<Vec<Mesh>> {
+    let SolidShape::Compound(items) = shape else {
+        return None;
+    };
+    let Some(SolidShape::ExtrudedArea(base)) = items.first() else {
+        return None;
+    };
+    let (plan, holes) = extrusion_rings(base)?;
+    if !holes.is_empty() || plan.len() < 3 || widths.is_empty() {
+        return None;
+    }
+    let (min, max) = plan
+        .iter()
+        .map(|p| p.0 * exterior[0] + p.1 * exterior[1])
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(s), hi.max(s))
+        });
+    let total: f64 = widths.iter().sum();
+    if !total.is_finite()
+        || total <= 0.0
+        || ((max - min) - total).abs() > LAYER_THICKNESS_TOLERANCE_FEET
+    {
+        return None;
+    }
+    let mut parts: Vec<(Ring, f64, f64)> = vec![(plan, 0.0, base.height_feet)];
+    for item in &items[1..] {
+        let SolidShape::PlacedExtrusion {
+            profile,
+            origin_feet,
+            axis,
+            ref_direction,
+            depth_feet,
+        } = item
+        else {
+            return None;
+        };
+        if *axis != [0.0, 0.0, 1.0] || *ref_direction != [1.0, 0.0, 0.0] {
+            return None;
+        }
+        let (outer, holes) = profile_rings(profile)?;
+        if !holes.is_empty() {
+            return None;
+        }
+        parts.push((outer, origin_feet[2], *depth_feet));
+    }
+    if parts
+        .iter()
+        .any(|(_, z, height)| !(z.is_finite() && height.is_finite() && *height > 0.0))
+    {
+        return None;
+    }
+    let mut meshes = Vec::with_capacity(widths.len());
+    let mut face = max;
+    for &width in widths {
+        let mut mesh = Mesh::default();
+        for (ring, z, height) in &parts {
+            let band = clip_ring_to_band(ring, exterior, face - width, face);
+            if let Some(section) = section(&band, &[]) {
+                mesh.append(prism(&section, |(x, y), t| [x, y, z + t * height]));
+            }
+        }
+        face -= width;
+        meshes.push(mesh);
+    }
+    Some(meshes)
 }
 
 fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
@@ -1164,6 +1353,36 @@ fn revolved_mesh(
     Some(mesh.two_sided())
 }
 
+/// The one layer of an element whose type has a single layer and whose body
+/// is a solid the layered splitters do not take apart (a wall whose base is cut
+/// at a shape-edited or level floor, #1384): the whole solid, where its extent along the
+/// exterior normal `exterior`, in the body's frame, is the layer's width within
+/// [`LAYER_THICKNESS_TOLERANCE_FEET`]. `None` for several layers, a solid that
+/// does not mesh, or a thickness that is not the layer's.
+pub fn one_layer_solid_meshes(
+    shape: &SolidShape,
+    exterior: [f64; 2],
+    widths: &[f64],
+) -> Option<Vec<Mesh>> {
+    let [width] = widths else {
+        return None;
+    };
+    let mesh = solid_mesh(shape)?;
+    let (min, max) = mesh
+        .vertices
+        .iter()
+        .map(|p| p[0] * exterior[0] + p[1] * exterior[1])
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(s), hi.max(s))
+        });
+    let thickness = max - min;
+    (width.is_finite()
+        && *width > 0.0
+        && thickness.is_finite()
+        && (thickness - width).abs() <= LAYER_THICKNESS_TOLERANCE_FEET)
+        .then(|| vec![mesh])
+}
+
 /// A solid shape's body in element-local feet.
 pub fn solid_mesh(shape: &SolidShape) -> Option<Mesh> {
     match shape {
@@ -1209,6 +1428,24 @@ pub fn solid_mesh(shape: &SolidShape) -> Option<Mesh> {
             axis_direction,
             angle_radians,
         } => revolved_mesh(profile, *axis_origin_feet, *axis_direction, *angle_radians),
+        SolidShape::PlacedRevolvedArea {
+            profile,
+            origin_feet,
+            axis_direction,
+            radial_direction,
+            angle_radians,
+        } => {
+            let y = unit(*axis_direction)?;
+            let z = unit(cross3(*radial_direction, y))?;
+            let x = cross3(y, z);
+            let mut mesh = revolved_mesh(profile, [0.0; 3], [0.0, 1.0, 0.0], *angle_radians)?;
+            for p in &mut mesh.vertices {
+                *p = std::array::from_fn(|i| {
+                    origin_feet[i] + x[i] * p[0] + y[i] * p[1] + z[i] * p[2]
+                });
+            }
+            Some(mesh)
+        }
         SolidShape::Compound(items) => {
             let mut meshes = items.iter().filter_map(solid_mesh);
             let mut mesh = meshes.next()?;
@@ -1217,16 +1454,27 @@ pub fn solid_mesh(shape: &SolidShape) -> Option<Mesh> {
             }
             Some(mesh)
         }
-        SolidShape::BooleanResult {
-            op,
-            operand_a,
-            operand_b,
-        } => {
-            let mut mesh = solid_mesh(operand_a)?;
-            if matches!(op, IfcBooleanOp::Union) {
-                if let Some(other) = solid_mesh(operand_b) {
-                    mesh.append(other);
+        SolidShape::BooleanResult { .. } => {
+            // A wall's profile cuts nest one level per cut, down the first
+            // operand (#1845): walked as a loop, so the file's cut count is not
+            // the stack's depth. A difference keeps its first operand's mesh; a
+            // union adds its second's, innermost first, as recursion did.
+            let mut unions = Vec::new();
+            let mut at = shape;
+            while let SolidShape::BooleanResult {
+                op,
+                operand_a,
+                operand_b,
+            } = at
+            {
+                if matches!(op, IfcBooleanOp::Union) {
+                    unions.push(operand_b.as_ref());
                 }
+                at = operand_a.as_ref();
+            }
+            let mut mesh = solid_mesh(at)?;
+            for other in unions.into_iter().rev().filter_map(solid_mesh) {
+                mesh.append(other);
             }
             Some(mesh)
         }
@@ -1270,7 +1518,8 @@ fn convex_hull(mut points: Vec<Point2>) -> Ring {
 }
 
 /// What an element covers in plan, in model feet: an extrusion's profile
-/// (holes kept) where it stands, and the convex hull of any other body.
+/// (holes kept) where it stands, the profile of a stepped wall's first item
+/// where the rest stand within it, and the convex hull of any other body.
 pub fn plan_outline(body: Body<'_>, placement: &Placement) -> Option<(Ring, Vec<Ring>)> {
     let to_model = |ring: &Ring| -> Ring {
         ring.iter()
@@ -1298,320 +1547,24 @@ pub fn plan_outline(body: Body<'_>, placement: &Placement) -> Option<(Ring, Vec<
                     })
                     .collect(),
             );
-            (hull.len() >= 3).then_some((hull, Vec::new()))
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ifc::entities::BrepTriangle;
-
-    fn area(section: &Section) -> f64 {
-        section
-            .cap_triangles
-            .iter()
-            .map(|&[a, b, c]| {
-                let p = &section.cap_points;
-                cross(p[a as usize], p[b as usize], p[c as usize]) / 2.0
-            })
-            .sum()
-    }
-
-    /// Signed volume of a closed mesh (divergence theorem).
-    fn volume(mesh: &Mesh) -> f64 {
-        mesh.triangles
-            .iter()
-            .map(|&[a, b, c]| {
-                let (a, b, c) = (
-                    mesh.vertices[a as usize],
-                    mesh.vertices[b as usize],
-                    mesh.vertices[c as usize],
-                );
-                dot(a, cross3(b, c)) / 6.0
-            })
-            .sum()
-    }
-
-    #[test]
-    fn a_concave_profile_triangulates_to_its_area() {
-        // An L: 4 x 4 less a 2 x 2 corner.
-        let l = vec![
-            (0.0, 0.0),
-            (4.0, 0.0),
-            (4.0, 2.0),
-            (2.0, 2.0),
-            (2.0, 4.0),
-            (0.0, 4.0),
-        ];
-        let s = section(&l, &[]).expect("section");
-        assert_eq!(s.cap_triangles.len(), 4);
-        assert!((area(&s) - 12.0).abs() < 1e-12);
-        // Clockwise input is turned counter-clockwise.
-        let mut cw = l.clone();
-        cw.reverse();
-        assert!((area(&section(&cw, &[]).expect("section")) - 12.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn holes_are_left_out_of_the_section() {
-        let outer = rectangle(10.0, 10.0);
-        let holes = vec![rectangle(2.0, 2.0), {
-            let r = rectangle(1.0, 1.0);
-            r.iter().map(|&(x, y)| (x + 3.0, y + 3.0)).collect()
-        }];
-        let s = section(&outer, &holes).expect("section");
-        assert_eq!(s.rings.len(), 3);
-        assert!((area(&s) - (100.0 - 4.0 - 1.0)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_self_intersecting_profile_draws_its_bounding_rectangle() {
-        // The last edge crosses the first; the ring still encloses area.
-        let crossing = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (1.0, -1.0)];
-        let s = section(&crossing, &[]).expect("section");
-        assert!((area(&s) - 20.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn degenerate_profiles_have_no_section() {
-        assert!(section(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)], &[]).is_none());
-        assert!(section(&[(0.0, 0.0), (1.0, 0.0)], &[]).is_none());
-        assert!(section(&[(0.0, 0.0), (f64::NAN, 0.0), (1.0, 1.0)], &[]).is_none());
-        assert!(
-            profile_rings(&ProfileDef::Rectangle {
-                width_feet: 0.0,
-                depth_feet: 1.0
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn an_extrusion_is_a_closed_prism_of_its_profile() {
-        let mesh = extrusion_mesh(&Extrusion::rectangle(4.0, 2.0, 3.0)).expect("mesh");
-        assert!((volume(&mesh) - 24.0).abs() < 1e-9);
-        let hollow = Extrusion {
-            width_feet: 0.0,
-            depth_feet: 0.0,
-            height_feet: 2.0,
-            profile_override: Some(ProfileDef::RectangleHollow {
-                overall_width_feet: 4.0,
-                overall_depth_feet: 4.0,
-                wall_thickness_feet: 1.0,
-            }),
-        };
-        let mesh = extrusion_mesh(&hollow).expect("mesh");
-        assert!((volume(&mesh) - (16.0 - 4.0) * 2.0).abs() < 1e-9);
-        assert!(extrusion_mesh(&Extrusion::rectangle(1.0, 1.0, 0.0)).is_none());
-    }
-
-    #[test]
-    fn steel_profiles_have_their_area() {
-        let cases = [
-            (
-                ProfileDef::IShape {
-                    overall_width_feet: 1.0,
-                    overall_depth_feet: 2.0,
-                    web_thickness_feet: 0.1,
-                    flange_thickness_feet: 0.2,
-                },
-                2.0 * 1.0 * 0.2 + 0.1 * 1.6,
-            ),
-            (
-                ProfileDef::TShape {
-                    overall_depth_feet: 2.0,
-                    flange_width_feet: 1.0,
-                    web_thickness_feet: 0.1,
-                    flange_thickness_feet: 0.2,
-                },
-                1.0 * 0.2 + 0.1 * 1.8,
-            ),
-            (
-                ProfileDef::LShape {
-                    overall_depth_feet: 2.0,
-                    overall_width_feet: 1.0,
-                    thickness_feet: 0.1,
-                },
-                2.0 * 0.1 + 0.9 * 0.1,
-            ),
-            (
-                ProfileDef::UShape {
-                    overall_depth_feet: 2.0,
-                    flange_width_feet: 1.0,
-                    web_thickness_feet: 0.1,
-                    flange_thickness_feet: 0.2,
-                },
-                2.0 * 0.2 * 1.0 + 0.1 * 1.6,
-            ),
-        ];
-        for (profile, expected) in cases {
-            let (outer, holes) = profile_rings(&profile).expect("rings");
-            let (x0, y0, x1, y1) = ring_bounds(&outer);
-            assert!(
-                (x0 + x1).abs() < 1e-12 && (y0 + y1).abs() < 1e-12,
-                "centred on its box"
-            );
-            let s = section(&outer, &holes).expect("section");
-            assert!((area(&s) - expected).abs() < 1e-9, "{profile:?}");
-        }
-    }
-
-    #[test]
-    fn a_circle_is_drawn_around_itself() {
-        let (outer, _) = profile_rings(&ProfileDef::Circle { radius_feet: 1.0 }).expect("rings");
-        let s = section(&outer, &[]).expect("section");
-        assert!(area(&s) > std::f64::consts::PI);
-        assert!(area(&s) < std::f64::consts::PI * 1.02);
-    }
-
-    #[test]
-    fn a_swept_beam_lies_along_its_directrix_with_its_depth_up() {
-        // A 0.3 deep, 0.25 wide section along a 2 degree slope: the fixed
-        // reference +Z sets the profile's X axis, so X is the depth.
-        let slope = 2f64.to_radians();
-        let d = [0.0, slope.cos(), -slope.sin()];
-        let shape = SolidShape::SweptPath {
-            profile: ProfileDef::Rectangle {
-                width_feet: 0.3,
-                depth_feet: 0.25,
-            },
-            directrix_points_feet: vec![[0.0, 0.0, 0.0], [0.0, 20.0 * d[1], 20.0 * d[2]]],
-            fixed_reference: [0.0, 0.0, 1.0],
-        };
-        let mesh = solid_mesh(&shape).expect("mesh");
-        assert!((volume(&mesh) - 20.0 * 0.3 * 0.25).abs() < 1e-9);
-        let across = |axis: [f64; 3]| {
-            let values: Vec<f64> = mesh.vertices.iter().map(|&v| dot(v, axis)).collect();
-            values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                - values.iter().copied().fold(f64::INFINITY, f64::min)
-        };
-        assert!((across([1.0, 0.0, 0.0]) - 0.25).abs() < 1e-9);
-        assert!((across([0.0, slope.sin(), slope.cos()]) - 0.3).abs() < 1e-9);
-        assert!((across(d) - 20.0).abs() < 1e-9);
-    }
-
-    /// RE-52: a placed extrusion stands its profile in the plane its axis
-    /// is normal to, X along the reference, Y the axis crossed with X.
-    #[test]
-    fn a_placed_extrusion_stands_its_profile_up() {
-        // An L-shaped step, X up and Y along, extruded 4 ft along -X.
-        let points = vec![
-            (0.0, 0.0),
-            (0.5, 0.0),
-            (0.5, 1.0),
-            (0.25, 1.0),
-            (0.25, 0.5),
-            (0.0, 0.5),
-        ];
-        let shape = SolidShape::PlacedExtrusion {
-            profile: ProfileDef::ArbitraryClosed { points },
-            origin_feet: [1.0, 2.0, 3.0],
-            axis: [-1.0, 0.0, 0.0],
-            ref_direction: [0.0, 0.0, 1.0],
-            depth_feet: 4.0,
-        };
-        let mesh = solid_mesh(&shape).expect("mesh");
-        assert!((volume(&mesh).abs() - 4.0 * 0.375).abs() < 1e-9);
-        // Y is (-1, 0, 0) × (0, 0, 1) = (0, 1, 0): profile (x, y) lands at
-        // origin + x up + y along +Y, swept to x = 1 - 4.
-        for (x, y) in [(0.5, 1.0), (0.25, 0.5)] {
-            for along in [1.0, -3.0] {
-                let want = [along, 2.0 + y, 3.0 + x];
-                assert!(
-                    mesh.vertices
-                        .iter()
-                        .any(|p| (0..3).all(|i| (p[i] - want[i]).abs() < 1e-12)),
-                    "missing {want:?}"
-                );
+            if hull.len() < 3 {
+                return None;
             }
+            // A stepped wall (RE-320) is its own plan to a height and pieces of
+            // it above: its first item is that plan, and the rest stand
+            // within it, so the hull of the first item is the hull of all.
+            if let SolidShape::Compound(items) = shape {
+                if let Some(SolidShape::ExtrudedArea(first)) = items.first() {
+                    if let Some((outer, holes)) = plan_outline(Body::Extrusion(first), placement) {
+                        let first_hull = convex_hull(outer.clone());
+                        if (signed_area(&first_hull).abs() - signed_area(&hull).abs()).abs() <= 1e-6
+                        {
+                            return Some((outer, holes));
+                        }
+                    }
+                }
+            }
+            Some((hull, Vec::new()))
         }
-        // A zero depth draws nothing.
-        let SolidShape::PlacedExtrusion {
-            profile,
-            origin_feet,
-            axis,
-            ref_direction,
-            ..
-        } = shape
-        else {
-            unreachable!()
-        };
-        let flat = SolidShape::PlacedExtrusion {
-            profile,
-            origin_feet,
-            axis,
-            ref_direction,
-            depth_feet: 0.0,
-        };
-        assert!(solid_mesh(&flat).is_none());
-    }
-
-    #[test]
-    fn a_revolution_and_a_brep_are_drawn() {
-        let shape = SolidShape::RevolvedArea {
-            profile: ProfileDef::Rectangle {
-                width_feet: 1.0,
-                depth_feet: 2.0,
-            },
-            axis_origin_feet: [2.0, 0.0, 0.0],
-            axis_direction: [0.0, 1.0, 0.0],
-            angle_radians: std::f64::consts::TAU,
-        };
-        let mesh = solid_mesh(&shape).expect("mesh");
-        assert!(!mesh.is_empty());
-        let brep = SolidShape::FacetedBrep {
-            vertices_feet: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            triangles: vec![
-                BrepTriangle(0, 2, 1),
-                BrepTriangle(0, 1, 3),
-                BrepTriangle(9, 9, 9),
-            ],
-        };
-        let mesh = solid_mesh(&brep).expect("mesh");
-        assert_eq!(
-            mesh.triangles.len(),
-            4,
-            "the bad triangle is dropped, the rest two-sided"
-        );
-    }
-
-    #[test]
-    fn a_difference_draws_its_first_operand() {
-        let shape = SolidShape::BooleanResult {
-            op: IfcBooleanOp::Difference,
-            operand_a: Box::new(SolidShape::ExtrudedArea(Extrusion::rectangle(
-                2.0, 2.0, 1.0,
-            ))),
-            operand_b: Box::new(SolidShape::ExtrudedArea(Extrusion::rectangle(
-                1.0, 1.0, 1.0,
-            ))),
-        };
-        assert!((volume(&solid_mesh(&shape).expect("mesh")) - 4.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn plan_outlines_turn_with_the_placement() {
-        let extrusion = Extrusion::rectangle(10.0, 1.0, 3.0);
-        let placement = Placement::new(Some([5.0, 5.0, 0.0]), Some(std::f64::consts::FRAC_PI_2));
-        let (outer, holes) =
-            plan_outline(Body::Extrusion(&extrusion), &placement).expect("outline");
-        assert!(holes.is_empty());
-        let (x0, y0, x1, y1) = ring_bounds(&outer);
-        assert!((x1 - x0 - 1.0).abs() < 1e-9 && (y1 - y0 - 10.0).abs() < 1e-9);
-        assert!(((x0 + x1) / 2.0 - 5.0).abs() < 1e-9 && ((y0 + y1) / 2.0 - 5.0).abs() < 1e-9);
-        let swept = SolidShape::SweptPath {
-            profile: ProfileDef::Rectangle {
-                width_feet: 1.0,
-                depth_feet: 1.0,
-            },
-            directrix_points_feet: vec![[0.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
-            fixed_reference: [0.0, 0.0, 1.0],
-        };
-        let (hull, _) =
-            plan_outline(Body::Solid(&swept), &Placement::new(None, None)).expect("outline");
-        assert_eq!(hull.len(), 4);
-        assert!((signed_area(&hull) - 5.0).abs() < 1e-9);
     }
 }

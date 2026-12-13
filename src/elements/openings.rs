@@ -9,9 +9,9 @@
 //! - A **level**, inherited from the host wall's level
 //! - A **location point** with a rotation angle
 //!
-//! Plus element-level overrides: `m_sill_height` for windows,
-//! `m_flip_hand` and `m_flip_facing` for doors (left-swing vs
-//! right-swing, interior vs exterior).
+//! Plus element-level overrides: `m_sill_height` for windows, and for doors
+//! the hand flip and facing flip (`m_hand_flipped` and `m_facing_flipped`,
+//! RE-343; the hinge side itself is not read).
 //!
 //! # Typical Revit field shape (stable 2016–2026)
 //!
@@ -24,8 +24,8 @@
 //! | `m_symbol_id` | ElementId | FamilySymbol (door type: "Single-Flush 36\" x 84\"") |
 //! | `m_location_x`, `m_location_y`, `m_location_z` | f64 | Door location in project coords |
 //! | `m_rotation` | f64 | Rotation angle in radians (usually aligned to host wall) |
-//! | `m_flip_hand` | bool | Hinge on opposite side |
-//! | `m_flip_facing` | bool | Swings into opposite space |
+//! | `m_hand_flipped` | bool | `HandFlipped`: the native record's `m_flippedX` |
+//! | `m_facing_flipped` | bool | `FacingFlipped`: its `m_flippedY` |
 //!
 //! Window:
 //!
@@ -39,84 +39,8 @@
 //! | `m_sill_height` | f64 | Height of windowsill above host level (feet) |
 
 use super::level::normalise_field_name;
-use crate::formats;
 use crate::geometry::Point3;
-use crate::walker::{DecodedElement, ElementDecoder, HandleIndex, InstanceField};
-use crate::{Error, Result};
-
-/// Registered decoder for the `Door` class.
-#[derive(Debug)]
-pub struct DoorDecoder;
-
-impl ElementDecoder for DoorDecoder {
-    fn class_name(&self) -> &'static str {
-        "Door"
-    }
-
-    fn decode(
-        &self,
-        bytes: &[u8],
-        schema: &formats::ClassEntry,
-        index: &HandleIndex,
-    ) -> Result<DecodedElement> {
-        self.decode_with_limits(bytes, schema, index, crate::walker::WalkerLimits::default())
-    }
-
-    fn decode_with_limits(
-        &self,
-        bytes: &[u8],
-        schema: &formats::ClassEntry,
-        _index: &HandleIndex,
-        limits: crate::walker::WalkerLimits,
-    ) -> Result<DecodedElement> {
-        if schema.name != "Door" {
-            return Err(Error::SchemaMismatch {
-                decoder: "Door",
-                schema: schema.name.clone(),
-            });
-        }
-        Ok(crate::walker::decode_instance_with_limits(
-            bytes, 0, schema, limits,
-        ))
-    }
-}
-
-/// Registered decoder for the `Window` class.
-#[derive(Debug)]
-pub struct WindowDecoder;
-
-impl ElementDecoder for WindowDecoder {
-    fn class_name(&self) -> &'static str {
-        "Window"
-    }
-
-    fn decode(
-        &self,
-        bytes: &[u8],
-        schema: &formats::ClassEntry,
-        index: &HandleIndex,
-    ) -> Result<DecodedElement> {
-        self.decode_with_limits(bytes, schema, index, crate::walker::WalkerLimits::default())
-    }
-
-    fn decode_with_limits(
-        &self,
-        bytes: &[u8],
-        schema: &formats::ClassEntry,
-        _index: &HandleIndex,
-        limits: crate::walker::WalkerLimits,
-    ) -> Result<DecodedElement> {
-        if schema.name != "Window" {
-            return Err(Error::SchemaMismatch {
-                decoder: "Window",
-                schema: schema.name.clone(),
-            });
-        }
-        Ok(crate::walker::decode_instance_with_limits(
-            bytes, 0, schema, limits,
-        ))
-    }
-}
+use crate::walker::{DecodedElement, InstanceField};
 
 /// Fields shared by every wall-hosted opening element (Door,
 /// Window, and future Opening). Gathered in one pass so neither
@@ -188,23 +112,12 @@ impl Door {
         };
         for (field_name, value) in &decoded.fields {
             match (normalise_field_name(field_name).as_str(), value) {
-                ("fliphand", InstanceField::Bool(b)) => out.flip_hand = Some(*b),
-                ("flipfacing", InstanceField::Bool(b)) => out.flip_facing = Some(*b),
+                ("handflipped", InstanceField::Bool(b)) => out.flip_hand = Some(*b),
+                ("facingflipped", InstanceField::Bool(b)) => out.flip_facing = Some(*b),
                 _ => {}
             }
         }
         out
-    }
-
-    /// True when the door has been flipped from its family-default
-    /// orientation (either hand or facing).
-    pub fn is_flipped(&self) -> Option<bool> {
-        match (self.flip_hand, self.flip_facing) {
-            (Some(h), Some(f)) => Some(h ^ f),
-            (Some(h), None) => Some(h),
-            (None, Some(f)) => Some(f),
-            (None, None) => None,
-        }
     }
 }
 
@@ -239,10 +152,5 @@ impl Window {
             }
         }
         out
-    }
-
-    /// Sill height in inches — convenience for US-customary callers.
-    pub fn sill_height_inches(&self) -> Option<f64> {
-        self.sill_height_feet.map(|ft| ft * 12.0)
     }
 }

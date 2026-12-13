@@ -31,16 +31,23 @@ TypedSchemaSummary = dict[str, int]
 Keys: ``classes``, ``fields``, ``cpp_types`` — all ``int``.
 """
 
-TypedField = dict[str, Union[str, int, list[int]]]
+TypedField = dict[str, Union[str, int, float, list[int]]]
 """Return shape of an entry in `RevitFile.read_adocument()["fields"]`.
 
 All entries have ``name`` (str) and ``kind`` (str). Additional keys
-depend on the kind:
+depend on the kind, of which there are eleven:
 
 - ``kind == "pointer"``: ``slot_a`` (int), ``slot_b`` (int)
 - ``kind == "element_id"``: ``tag`` (int), ``id`` (int)
 - ``kind == "ref_container"``: ``count`` (int), ``col_a`` (list[int]), ``col_b`` (list[int])
+- ``kind == "integer"``: ``value`` (int), ``signed`` (bool), ``size`` (int)
+- ``kind == "float"``: ``value`` (float), ``size`` (int)
+- ``kind == "bool"``: ``value`` (bool)
+- ``kind == "guid"``: ``bytes`` (list[int])
+- ``kind == "string"``: ``value`` (str)
+- ``kind == "vector"``: ``len`` (int)
 - ``kind == "bytes"``: ``len`` (int)
+- ``kind == "unknown"``: no further key
 """
 
 TypedADocument = dict[str, Union[int, list[TypedField]]]
@@ -62,7 +69,7 @@ Keys:
   decompressed stream bytes.
 - ``fields`` (list[TypedField]): decoded schema fields.
 - ``parameters`` (list[dict]): AProperty* value carriers, then, on Revit
-  2023 to 2027 files, the saved parameters of the element and its type,
+  2015 to 2027 files (2015 to 2022 experimentally), the saved parameters of the element and its type,
   as ``rvt-elements`` lists them: ``name`` (str | None), ``parameter_id``
   (int), ``kind``, ``storage_type``, ``spec_type_id``, ``group_type_id``,
   ``value`` (internal units), ``si_value`` / ``si_unit``, ``target_name``,
@@ -208,16 +215,23 @@ class RevitFile:
         """
 
     def schedule_csv(
-        self, kind: str = "elements", metric: bool = False, excel: bool = False
+        self,
+        kind: str = "elements",
+        metric: bool = False,
+        excel: bool = False,
+        phase: str | int | None = None,
     ) -> str:
         """Spreadsheet schedule of the decoded model as CSV text.
 
-        ``kind="elements"``: every building element (Revit ElementId, IFC
-        type, level, material, placement, size, host of a door or window).
-        ``kind="rooms"``: every room (number, name, level). ``metric=True``
+        ``kind="elements"``: every building element the IFC export writes
+        (Revit ElementId, IFC type, level, material, placement, size, host of
+        a door or window), on the storey the export puts it on.
+        ``kind="rooms"``: every space the export writes (number, name, level,
+        area, and ``space_kind``: ``room``, ``area``, ``mep_space`` or
+        ``family_instance``). ``metric=True``
         writes lengths in metres; ``excel=True`` prefixes a UTF-8 BOM for
-        Excel on Windows. Unknown values are empty cells. Raises
-        ``ValueError`` for another ``kind``.
+        Excel on Windows. Unknown values are empty cells. ``phase`` is
+        ``write_ifc``'s. Raises ``ValueError`` for another ``kind``.
         """
 
     def metadata(self, redact: bool = False) -> FileMetadata:
@@ -298,16 +312,29 @@ class RevitFile:
         kind-specific shape as ``read_adocument()["fields"]``.
         ``typed`` is the typed projection when
         ``class_name`` is in ``MVP_TYPED_CLASSES``, else ``None``.
+
+        The elements are those of the export at the phase the handle holds:
+        the project's last until an export names another
+        (``write_ifc(phase=...)``). A project whose last phase holds no room
+        has the rooms of the latest phase that holds any, and a
+        ``RuntimeWarning`` says so.
         """
 
     def element_counts(self) -> TypedElementCounts:
         """Return decoded element counts as ``{"total": int,
         "by_class": dict[str, int]}``. Matches ``rvt-elements
         --counts`` and ``export_diagnostics()["decoded"]
-        ["production_walker_elements"]`` for ``total``.
+        ["production_walker_elements"]`` for ``total``. The phase is
+        ``decoded_elements``'s.
         """
 
-    def write_ifc(self, mode: str = "scaffold", allow_partial: bool = False) -> str:
+    def write_ifc(
+        self,
+        mode: str = "scaffold",
+        allow_partial: bool = False,
+        saved_meshes: bool = True,
+        phase: str | int | None = None,
+    ) -> str:
         """Produce an IFC4 STEP string for this file via the
         ``RvtDocExporter``.
 
@@ -321,18 +348,65 @@ class RevitFile:
         Raises ``ValueError`` when a resource limit kept part of the
         file from being read (``unread_streams()`` lists it), unless
         ``allow_partial=True``; open the file with a larger
-        ``max_stream_bytes`` / ``max_inflate_bytes`` to read it.
+        ``max_stream_bytes`` / ``max_inflate_bytes`` to read a stream. A
+        reader that stopped at its work budget leaves out what it would
+        have read, and the IFC is still returned, with a
+        ``RuntimeWarning`` naming it. No option raises a work budget.
+
+        Every element of a Revit 2023 to 2027 file that would be a bounding
+        box is drawn from the mesh Revit saved for it where all of a mesh
+        decodes, as ``rvt-ifc`` draws them; ``saved_meshes=False`` keeps
+        their bounding boxes (``rvt-ifc --no-saved-meshes``). On Revit 2024 to
+        2027 files a wall that embeds a curtain wall is drawn from its saved
+        mesh too where Revit raised its base, and ``saved_meshes=False`` keeps
+        its record's body. A ``RuntimeWarning`` says when the saved graphics
+        could not be read, or an element's decoded only in part, and so keeps
+        its box.
+
+        ``phase`` is a project phase's name (matched exactly first) or its
+        ElementId, as ``rvt-ifc --phase`` takes it, and the export shows that
+        phase: an element that does not exist in it, and a room whose own
+        phase is not it, are left out. ``None``, the default, is the
+        project's last phase, except that a project whose last phase holds
+        no room writes the rooms of the latest phase that holds any, with a
+        ``RuntimeWarning`` naming the phase and the diagnostics'
+        ``room_phase_fallback`` counting them; a phase named, the last
+        included, is exact and writes none of them. A phase the file does not
+        have raises ``ValueError`` listing the phases it does.
         """
 
-    def export_diagnostics_json(self) -> str:
+    def export_diagnostics_json(
+        self,
+        saved_meshes: bool = True,
+        phase: str | int | None = None,
+        element_provenance: bool = False,
+        export_decisions: bool = False,
+    ) -> str:
         """Produce the JSON diagnostics sidecar for the default IFC
         export. The schema matches ``rvt-ifc --diagnostics`` and
-        ``docs/schemas/export-diagnostics.schema.json``.
+        ``docs/schemas/export-diagnostics.schema.json``. ``saved_meshes``
+        and ``phase`` are ``write_ifc``'s: the diagnostics describe the
+        export it writes. ``element_provenance=True`` also lists where
+        each decoded element was read from (``decoded.element_provenance``,
+        as ``rvt-ifc --element-provenance``): far larger than the rest of
+        the diagnostics, so it is off unless asked for.
+        ``export_decisions=True`` also lists each fail-closed decision per
+        element (``export_decisions``, as ``rvt-ifc --export-decisions``):
+        why an element was left out, a body is only its record's box, an
+        opening was not cut or an outline was not read, bounded per reason.
         """
 
-    def export_diagnostics(self) -> dict[str, Any]:
+    def export_diagnostics(
+        self,
+        saved_meshes: bool = True,
+        phase: str | int | None = None,
+        element_provenance: bool = False,
+        export_decisions: bool = False,
+    ) -> dict[str, Any]:
         """Produce the default IFC export diagnostics as a Python
-        dict. Equivalent to ``json.loads(export_diagnostics_json())``.
+        dict. Equivalent to
+        ``json.loads(export_diagnostics_json(saved_meshes, phase,
+        element_provenance, export_decisions))``.
         """
 
     def elem_table_header(self) -> dict[str, int]:
@@ -372,14 +446,29 @@ def read_metadata(path: str, redact: bool = False) -> FileMetadata:
     """
 
 
-def rvt_to_ifc(path: str, mode: str = "scaffold", allow_partial: bool = False) -> str:
+def rvt_to_ifc(
+    path: str,
+    mode: str = "scaffold",
+    allow_partial: bool = False,
+    saved_meshes: bool = True,
+    phase: str | int | None = None,
+) -> str:
     """One-shot: open ``path``, run ``RvtDocExporter``, return the
     IFC4 STEP text. Equivalent to
-    ``RevitFile(path).write_ifc(mode=mode, allow_partial=allow_partial)``.
+    ``RevitFile(path).write_ifc(mode=mode, allow_partial=allow_partial,
+    saved_meshes=saved_meshes, phase=phase)``.
     """
 
 
-def rvt_to_ifc_diagnostics(path: str) -> str:
+def rvt_to_ifc_diagnostics(
+    path: str,
+    saved_meshes: bool = True,
+    phase: str | int | None = None,
+    element_provenance: bool = False,
+    export_decisions: bool = False,
+) -> str:
     """One-shot: open ``path``, run ``RvtDocExporter``, return the
-    JSON diagnostics sidecar.
+    JSON diagnostics sidecar of the export ``rvt_to_ifc`` writes with the
+    same ``saved_meshes`` and ``phase``. ``element_provenance`` and
+    ``export_decisions`` are ``RevitFile.export_diagnostics_json``'s.
     """

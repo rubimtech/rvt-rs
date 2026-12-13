@@ -35,3 +35,22 @@ pub fn sample_for_year(year: u32) -> PathBuf {
 pub const ALL_YEARS: [u32; 12] = [
     2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
 ];
+
+/// The Unix timestamp the committed synthetic IFC fixtures are written with,
+/// so their header and owner history do not change from run to run.
+pub const SYNTHETIC_FIXTURE_TIMESTAMP: i64 = 1_700_000_000;
+
+/// Write `step`, the writer's output for a synthetic model written at
+/// [`SYNTHETIC_FIXTURE_TIMESTAMP`], to `$CARGO_TARGET_TMPDIR/synthetic-fixtures/<name>`.
+/// CI's IfcOpenShell job validates it there (`ifcopenshell.validate` and
+/// `tools/ci/ifc_schema_arity.py`, whose placement probes pin these models'
+/// walls, slab and column), and the test job uploads it as the
+/// `synthetic-fixtures` artifact, from which each release pull request
+/// refreshes the viewer's download copies in `tests/fixtures/`. Nothing
+/// compares it with those copies: a change to the writer's output is checked
+/// for validity, not for being a change.
+pub fn write_synthetic_output(name: &str, step: &str) {
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("synthetic-fixtures");
+    std::fs::create_dir_all(&out).expect("synthetic-fixtures dir");
+    std::fs::write(out.join(name), step).expect("write the synthetic output");
+}

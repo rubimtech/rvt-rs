@@ -6,6 +6,7 @@
 //! bytes and refuses truncated streams, so we skip the gzip header manually
 //! and pump the raw DEFLATE body through `flate2::read::DeflateDecoder`.
 
+use crate::le_bytes;
 use crate::{Error, Result};
 use flate2::read::DeflateDecoder;
 use std::io::{Read, Write};
@@ -24,9 +25,26 @@ pub const GZIP_MAGIC: [u8; 3] = [0x1F, 0x8B, 0x08];
 pub const DEFAULT_MAX_INFLATE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default maximum inflated bytes of one multi-member stream, all its members
-/// together: what [`InflateLimits::max_stream_total_bytes`] gives at the
-/// default per-member cap.
+/// together, for a stream stored in at most a sixteenth of it: the floor of
+/// [`InflateLimits::max_stream_total_bytes_for`] at the default per-member cap.
 pub const DEFAULT_MAX_INFLATED_STREAM_BYTES: usize = 1024 * 1024 * 1024;
+
+/// How many times its stored size a multi-member stream may inflate to at the
+/// default limits, above [`DEFAULT_MAX_INFLATED_STREAM_BYTES`] and up to
+/// [`MAX_SCALED_INFLATED_STREAM_BYTES`]. A 202 MB Revit 2024 model's 141 MiB
+/// partition (148,279,248 bytes stored) inflates past 1 GiB, more than 7.2 times
+/// its stored size, the one such ratio measured (#1075); 16 leaves twice that.
+pub const INFLATED_STREAM_RATIO: usize = 16;
+
+/// The most a multi-member stream may inflate to at the default per-member
+/// cap, however large it is stored: 4 GiB on a 64-bit target; 1 GiB on a 32-bit
+/// one, WebAssembly included, whose whole address space is 4 GiB. A larger
+/// stream needs a raised per-member cap (`--large-model`).
+pub const MAX_SCALED_INFLATED_STREAM_BYTES: usize = if usize::BITS >= 64 {
+    (4u64 << 30) as usize
+} else {
+    DEFAULT_MAX_INFLATED_STREAM_BYTES
+};
 
 /// Upper bound on the capacity reserved before a DEFLATE member is
 /// decoded. The reservation must not scale with the input that follows
@@ -71,12 +89,29 @@ impl Default for InflateLimits {
 }
 
 impl InflateLimits {
-    /// The cap on one multi-member stream's inflated members together:
-    /// [`DEFAULT_MAX_INFLATED_STREAM_BYTES`], or `max_output_bytes` when that
-    /// is larger, so raising the per-member cap for a large model raises
-    /// the stream's total with it (#1075).
+    /// The cap on one multi-member stream's inflated members together, for a
+    /// stream of any stored size: [`DEFAULT_MAX_INFLATED_STREAM_BYTES`], or
+    /// `max_output_bytes` when that is larger, so raising the per-member cap
+    /// for a large model raises the stream's total with it (#1075).
+    /// [`Self::max_stream_total_bytes_for`] is the cap the readers apply.
     pub fn max_stream_total_bytes(&self) -> usize {
         DEFAULT_MAX_INFLATED_STREAM_BYTES.max(self.max_output_bytes)
+    }
+
+    /// The cap on the inflated members together of a stream stored in
+    /// `stored_bytes`: [`INFLATED_STREAM_RATIO`] times its stored size, at
+    /// least [`DEFAULT_MAX_INFLATED_STREAM_BYTES`] and at most
+    /// [`MAX_SCALED_INFLATED_STREAM_BYTES`], or `max_output_bytes` when that
+    /// is larger. A small file cannot make a reader hold more than 1 GiB of
+    /// one stream; a stream that is itself large may inflate further (#1075).
+    pub fn max_stream_total_bytes_for(&self, stored_bytes: usize) -> usize {
+        stored_bytes
+            .saturating_mul(INFLATED_STREAM_RATIO)
+            .clamp(
+                DEFAULT_MAX_INFLATED_STREAM_BYTES,
+                MAX_SCALED_INFLATED_STREAM_BYTES,
+            )
+            .max(self.max_output_bytes)
     }
 }
 
@@ -90,16 +125,9 @@ pub struct InflateShortfall {
     /// [`InflateLimits::max_output_bytes`].
     pub members_over_limit: usize,
     /// True when the members stopped at the stream's inflated total
-    /// ([`InflateLimits::max_stream_total_bytes`]) and the rest were not
+    /// ([`InflateLimits::max_stream_total_bytes_for`]) and the rest were not
     /// inflated.
     pub stopped_at_total: bool,
-}
-
-impl InflateShortfall {
-    /// True when no limit left anything out.
-    pub fn is_complete(&self) -> bool {
-        self.members_over_limit == 0 && !self.stopped_at_total
-    }
 }
 
 /// Stored bytes in a full checksum page (`PagedStreamImplReader<..., 65249>`).
@@ -130,7 +158,7 @@ fn clean_stream_path(path: &str) -> &str {
 /// out at first because stripping it lowered an opportunistic class-name
 /// count; that count was drift garbage. With the strip, every file of one
 /// Revit release inflates to the byte-identical schema, family or project,
-/// and without it no two do (`examples/probe_schema_page_strip.rs`).
+/// and without it no two do (`probes/examples/probe_schema_page_strip.rs`).
 ///
 /// `ProjectInformation`, `PartAtom`, `BasicFileInfo`, and preview streams are
 /// never gated — they are not routed through the paged gzip reader.
@@ -190,6 +218,39 @@ pub fn strip_revit_page_checksums(data: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&data[full_pages * REVIT_STORED_PAGE_BYTES..]);
     out
+}
+
+/// [`strip_revit_page_checksums`] on bytes the caller owns: the payloads are
+/// moved down over the trailers in the same buffer, so a stream the caller has
+/// just read is not held twice while it is stripped (#1075).
+pub(crate) fn strip_revit_page_checksums_in_place(mut data: Vec<u8>) -> Vec<u8> {
+    let full_pages = data.len() / REVIT_STORED_PAGE_BYTES;
+    if full_pages == 0 {
+        return data;
+    }
+    let remainder_start = full_pages * REVIT_STORED_PAGE_BYTES;
+    let remainder = data.len() - remainder_start;
+    for page in 1..full_pages {
+        let from = page * REVIT_STORED_PAGE_BYTES;
+        data.copy_within(
+            from..from + REVIT_PAGE_PAYLOAD_BYTES,
+            page * REVIT_PAGE_PAYLOAD_BYTES,
+        );
+    }
+    let stripped = full_pages * REVIT_PAGE_PAYLOAD_BYTES;
+    data.copy_within(remainder_start.., stripped);
+    data.truncate(stripped + remainder);
+    data
+}
+
+/// [`prepare_stream_for_inflate`] on stored bytes the caller owns, which are
+/// stripped in place rather than copied (#1075).
+pub(crate) fn prepare_stream_owned(stream_name: &str, stored: Vec<u8>) -> Vec<u8> {
+    if is_checksum_paged_stream(stream_name) {
+        strip_revit_page_checksums_in_place(stored)
+    } else {
+        stored
+    }
 }
 
 /// Return checksum-clean bytes ready for inflate when `stream_name` is gated.
@@ -267,6 +328,9 @@ pub struct InflatedStream {
     /// header and DEFLATE stream take there.
     // Tracker: B82.
     members: Vec<(usize, usize)>,
+    /// Each member's CRC-32, computed the first time a reader checks it:
+    /// every native pass checks the same members.
+    crcs: Vec<std::sync::OnceLock<u32>>,
 }
 
 impl InflatedStream {
@@ -278,32 +342,84 @@ impl InflatedStream {
 
     /// [`Self::from_stored`] under `limits`: each member is capped at
     /// `max_output_bytes` and the members together at
-    /// [`InflateLimits::max_stream_total_bytes`], with what the caps left out.
+    /// [`InflateLimits::max_stream_total_bytes_for`] its stored size, with
+    /// what the caps left out.
     pub fn from_stored_with_limits(
         stream_name: &str,
         stored: &[u8],
         limits: InflateLimits,
     ) -> (Self, InflateShortfall) {
         let prepared = prepare_stream_for_inflate(stream_name, stored);
-        let (chunks, shortfall) = inflate_all_members_with_limits(
-            prepared.as_ref(),
-            limits,
-            limits.max_stream_total_bytes(),
-        );
-        let total: usize = chunks.iter().map(|(_, _, chunk)| chunk.len()).sum();
-        let mut concat = Vec::with_capacity(total);
-        let mut chunk_ends = Vec::with_capacity(chunks.len());
-        let mut members = Vec::with_capacity(chunks.len());
-        for (offset, consumed, chunk) in &chunks {
-            concat.extend_from_slice(chunk);
-            chunk_ends.push(concat.len());
-            members.push((*offset, *consumed));
+        Self::from_prepared_with_limits(prepared.as_ref(), stored.len(), limits)
+    }
+
+    /// [`Self::from_stored_with_limits`] for a stream already prepared
+    /// ([`prepare_stream_for_inflate`]), `stored_len` being its stored size,
+    /// which sets the cap on the members together.
+    ///
+    /// Each member is inflated onto the end of the one buffer that holds them
+    /// all, rather than into a buffer of its own that is joined to the others
+    /// afterwards: that held the whole stream twice at once (#1075). A
+    /// WebAssembly build, whose linear memory is committed as it grows and
+    /// never returned, joins them as before into a buffer of the exact size.
+    pub(crate) fn from_prepared_with_limits(
+        prepared: &[u8],
+        stored_len: usize,
+        limits: InflateLimits,
+    ) -> (Self, InflateShortfall) {
+        let aggregate = limits.max_stream_total_bytes_for(stored_len);
+        let mut concat: Vec<u8> = Vec::new();
+        let mut chunk_ends = Vec::new();
+        let mut members = Vec::new();
+        let mut shortfall = InflateShortfall::default();
+        if cfg!(target_arch = "wasm32") {
+            let (chunks, left_out) = inflate_all_members_with_limits(prepared, limits, aggregate);
+            shortfall = left_out;
+            let total: usize = chunks.iter().map(|(_, _, chunk)| chunk.len()).sum();
+            concat = Vec::with_capacity(total);
+            chunk_ends.reserve(chunks.len());
+            members.reserve(chunks.len());
+            for (offset, consumed, chunk) in &chunks {
+                concat.extend_from_slice(chunk);
+                chunk_ends.push(concat.len());
+                members.push((*offset, *consumed));
+            }
+        } else {
+            let mut total = 0usize;
+            for offset in find_gzip_offsets(prepared) {
+                let start = concat.len();
+                match inflate_member_into(prepared, offset, limits, &mut concat) {
+                    Ok(consumed) => {
+                        let len = concat.len() - start;
+                        if total.saturating_add(len) > aggregate {
+                            concat.truncate(start);
+                            shortfall.stopped_at_total = true;
+                            break;
+                        }
+                        total += len;
+                        chunk_ends.push(concat.len());
+                        members.push((offset, consumed));
+                    }
+                    Err(Error::DecompressLimitExceeded(_)) => {
+                        concat.truncate(start);
+                        shortfall.members_over_limit += 1;
+                    }
+                    Err(_) => concat.truncate(start),
+                }
+            }
+            concat.shrink_to_fit();
+            chunk_ends.shrink_to_fit();
+            members.shrink_to_fit();
         }
+        let crcs = (0..members.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         (
             Self {
                 concat,
                 chunk_ends,
                 members,
+                crcs,
             },
             shortfall,
         )
@@ -314,12 +430,54 @@ impl InflatedStream {
     /// header and DEFLATE stream take there.
     // Tracker: B82.
     pub fn member_at(&self, offset: usize) -> Option<(&[u8], usize)> {
+        let (i, member) = self.member_index(offset)?;
+        Some((member, self.members[i].1))
+    }
+
+    /// The index of the member whose gzip header starts at `offset`, and its
+    /// inflated bytes.
+    pub(crate) fn member_index(&self, offset: usize) -> Option<(usize, &[u8])> {
         let i = self
             .members
             .binary_search_by_key(&offset, |&(start, _)| start)
             .ok()?;
         let start = i.checked_sub(1).map_or(0, |prev| self.chunk_ends[prev]);
-        Some((&self.concat[start..self.chunk_ends[i]], self.members[i].1))
+        Some((i, &self.concat[start..self.chunk_ends[i]]))
+    }
+
+    /// The bytes member `index` takes in the prepared stream: its gzip header
+    /// and its DEFLATE stream.
+    pub(crate) fn member_consumed(&self, index: usize) -> Option<usize> {
+        self.members.get(index).map(|&(_, consumed)| consumed)
+    }
+
+    /// Where member `index` starts in the concatenated inflated bytes
+    /// ([`Self::bytes`]).
+    pub(crate) fn member_start(&self, index: usize) -> Option<usize> {
+        if index >= self.chunk_ends.len() {
+            return None;
+        }
+        Some(index.checked_sub(1).map_or(0, |prev| self.chunk_ends[prev]))
+    }
+
+    /// The inflated bytes of members `first` to `last` together, which are
+    /// stored one after the other.
+    pub(crate) fn members_span(&self, first: usize, last: usize) -> Option<&[u8]> {
+        let start = first
+            .checked_sub(1)
+            .map_or(Some(0), |prev| self.chunk_ends.get(prev).copied())?;
+        self.concat.get(start..*self.chunk_ends.get(last)?)
+    }
+
+    /// The CRC-32 of the member [`Self::member_at`] gives for `offset`,
+    /// computed once for the stream's lifetime.
+    pub(crate) fn member_crc_at(&self, offset: usize) -> Option<u32> {
+        let (i, member) = self.member_index(offset)?;
+        Some(*self.crcs.get(i)?.get_or_init(|| {
+            let mut crc = flate2::Crc::new();
+            crc.update(member);
+            crc.sum()
+        }))
     }
 
     /// The inflated members, concatenated in stored order.
@@ -517,8 +675,7 @@ pub fn gzip_header_len(data: &[u8], offset: usize) -> Option<usize> {
     if flags & 0x04 != 0 {
         // FEXTRA: 2-byte LE length, then that many bytes
         let xlen_end = pos.checked_add(2)?;
-        let xlen_bytes = data.get(pos..xlen_end)?;
-        let xlen = u16::from_le_bytes([xlen_bytes[0], xlen_bytes[1]]) as usize;
+        let xlen = le_bytes::u16_at(data, pos)? as usize;
         pos = xlen_end.checked_add(xlen)?;
     }
     if flags & 0x08 != 0 {
@@ -552,8 +709,8 @@ pub fn gzip_header_len(data: &[u8], offset: usize) -> Option<usize> {
     // optional flag fields fire when those flags are clear. Verify
     // the base header actually fits in the buffer before returning —
     // otherwise a caller using the returned length to slice past
-    // `data.len()` will panic. Discovered by the Q-04 regression
-    // harness on a 9-byte `[0x1f, 0x8b, 0x08, 0x00, ...]` input.
+    // `data.len()` will panic, as a 9-byte `[0x1f, 0x8b, 0x08, 0x00, ...]`
+    // input once did.
     if pos > data.len() {
         return None;
     }
@@ -620,6 +777,32 @@ pub fn inflate_member_at_with_limits(
         .min(INITIAL_INFLATE_CAPACITY_BYTES)
         .min(limits.max_output_bytes);
     let mut out = Vec::with_capacity(cap);
+    let consumed = inflate_member_into(data, offset, limits, &mut out)?;
+    // Results are retained per member by the chunk collectors; trim the
+    // amortised-growth slack so retained buffers cost what they hold.
+    out.shrink_to_fit();
+    Ok((out, consumed))
+}
+
+/// Inflate the member at `offset` onto the end of `out`, under the same
+/// per-member cap as [`inflate_member_at_with_limits`], which counts only what
+/// this call appends. Returns the bytes of `data` the member's header and
+/// DEFLATE stream take. On an error `out` may hold part of the member.
+fn inflate_member_into(
+    data: &[u8],
+    offset: usize,
+    limits: InflateLimits,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let header_len =
+        gzip_header_len(data, offset).ok_or_else(|| Error::Decompress("no gzip header".into()))?;
+    let body_start = offset
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Decompress("gzip header offset overflow".into()))?;
+    let body = data
+        .get(body_start..)
+        .ok_or_else(|| Error::Decompress("gzip header extends past input".into()))?;
+    let base = out.len();
     // Chunked read loop so we can enforce the cap deterministically.
     let mut decoder = DeflateDecoder::new(body);
     let mut buf = [0u8; 8192];
@@ -630,7 +813,7 @@ pub fn inflate_member_at_with_limits(
         if n == 0 {
             break;
         }
-        let next_len = out.len().checked_add(n).ok_or_else(|| {
+        let next_len = (out.len() - base).checked_add(n).ok_or_else(|| {
             Error::DecompressLimitExceeded("DEFLATE output length overflow".into())
         })?;
         if next_len > limits.max_output_bytes {
@@ -641,10 +824,7 @@ pub fn inflate_member_at_with_limits(
         }
         out.extend_from_slice(&buf[..n]);
     }
-    // Results are retained per member by the chunk collectors; trim the
-    // amortised-growth slack so retained buffers cost what they hold.
-    out.shrink_to_fit();
-    Ok((out, header_len + decoder.total_in() as usize))
+    Ok(header_len + decoder.total_in() as usize)
 }
 
 /// Inflate the DEFLATE stream that follows a gzip header starting at `offset`.
@@ -785,13 +965,11 @@ fn inflate_all_members_with_limits(
 /// byte triples in random compressed data are false positives).
 ///
 /// Backwards-compatible wrapper around [`inflate_all_chunks_with_limits`].
-/// Uses default per-chunk limits (256 MiB) and a 1 GiB aggregate cap.
+/// Uses default per-chunk limits (256 MiB) and the default aggregate cap for
+/// `data`'s size ([`InflateLimits::max_stream_total_bytes_for`]).
 pub fn inflate_all_chunks(data: &[u8]) -> Vec<Vec<u8>> {
-    inflate_all_chunks_with_limits(
-        data,
-        InflateLimits::default(),
-        1024 * 1024 * 1024, // 1 GiB aggregate
-    )
+    let limits = InflateLimits::default();
+    inflate_all_chunks_with_limits(data, limits, limits.max_stream_total_bytes_for(data.len()))
 }
 
 /// Encode `bytes` as Revit's "truncated-gzip" stream format: a minimal
@@ -908,428 +1086,4 @@ pub fn validate_truncated_gzip_prefix8_round_trip(bytes: &[u8]) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_magic() {
-        assert!(has_gzip_magic(&[0x1F, 0x8B, 0x08, 0, 0, 0], 0));
-        assert!(!has_gzip_magic(&[0x1F, 0x8B, 0x07], 0));
-        assert!(has_gzip_magic(&[0xFF, 0x1F, 0x8B, 0x08], 1));
-    }
-
-    #[test]
-    fn minimal_gzip_header_len() {
-        // magic(3) + method(1) + flags=0(1) + mtime(4) + xfl(1) + os(1) = 10
-        let hdr = [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0x0B];
-        assert_eq!(gzip_header_len(&hdr, 0), Some(10));
-    }
-
-    #[test]
-    fn gzip_header_with_fname() {
-        // flags = 0x08 (FNAME), followed by "foo\0" after 10-byte base
-        let hdr = [
-            0x1F, 0x8B, 0x08, 0x08, 0, 0, 0, 0, 0, 0x0B, b'f', b'o', b'o', 0,
-        ];
-        assert_eq!(gzip_header_len(&hdr, 0), Some(14));
-    }
-
-    #[test]
-    fn inflate_capacity_hint_does_not_scale_with_remaining_input() {
-        // `inflate_all_chunks_with_limits` hands every gzip member the
-        // whole stream from that member's offset, and every member's
-        // buffer stays alive in the collected results. A per-member
-        // reservation of `4 x remaining` therefore reserves
-        // O(members x stream) bytes: native allocators never commit
-        // untouched capacity, but wasm32 linear memory commits every
-        // page, and a 33 MB Revit 2024 project trapped at the 4 GiB
-        // ceiling in ~140 ms (viewer demo core-interior-2024).
-        let mut data = truncated_gzip_encode(b"tiny payload").unwrap();
-        data.resize(data.len() + 8 * 1024 * 1024, 0);
-        let out = inflate_at_with_limits(&data, 0, InflateLimits::default()).unwrap();
-        assert_eq!(out, b"tiny payload");
-        assert!(
-            out.capacity() <= 1024 * 1024,
-            "capacity {} scales with the 8 MiB of trailing input",
-            out.capacity()
-        );
-    }
-
-    #[test]
-    fn compressed_bomb_rejected_by_inflate_limits() {
-        // Build a minimal compressed bomb: truncated-gzip header plus a
-        // DEFLATE body that inflates 1 MB of zeros. Then set the inflate
-        // cap below 1 MB and assert the call refuses rather than
-        // allocating past the limit.
-        use flate2::{Compression, write::DeflateEncoder};
-        use std::io::Write;
-        let payload = vec![0u8; 1024 * 1024]; // 1 MiB of zeros
-        let mut bomb = Vec::new();
-        bomb.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
-        let mut enc = DeflateEncoder::new(&mut bomb, Compression::default());
-        enc.write_all(&payload).unwrap();
-        enc.finish().unwrap();
-
-        // Bomb ratio is ~1000:1 — a few KB expands to 1 MB. Cap at
-        // 64 KB to force rejection; a legit Formats/Latest stream is
-        // nowhere near this small-compared-to-header.
-        let tight = InflateLimits {
-            max_output_bytes: 64 * 1024,
-        };
-        let result = inflate_at_with_limits(&bomb, 0, tight);
-        match result {
-            Err(Error::DecompressLimitExceeded(msg)) => {
-                assert!(msg.contains("65536"), "error should name the cap: {msg}");
-            }
-            other => panic!("expected DecompressLimitExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn legitimate_decompression_under_default_limit_still_works() {
-        // Sanity: ordinary small payloads continue to inflate with the
-        // default cap. Previous regressions have come from over-zealous
-        // cap application.
-        let payload = b"hello, world";
-        let compressed = truncated_gzip_encode(payload).unwrap();
-        let out = inflate_at_with_limits(&compressed, 0, InflateLimits::default()).unwrap();
-        assert_eq!(&out[..], payload);
-    }
-
-    // ---- WRT-11: truncated-gzip encoder validation ----
-
-    #[test]
-    fn round_trip_empty_payload_is_ok() {
-        assert!(validate_truncated_gzip_round_trip(b"").is_ok());
-        assert!(validate_truncated_gzip_prefix8_round_trip(b"").is_ok());
-    }
-
-    #[test]
-    fn round_trip_single_byte_is_ok() {
-        for b in 0..=255_u8 {
-            let payload = [b];
-            validate_truncated_gzip_round_trip(&payload)
-                .unwrap_or_else(|e| panic!("round-trip failed for 0x{b:02x}: {e}"));
-        }
-    }
-
-    #[test]
-    fn round_trip_typical_schema_payload_is_ok() {
-        // Size + entropy pattern similar to a Formats/Latest chunk:
-        // ~8 KB of mixed ASCII + binary noise.
-        let mut payload = Vec::with_capacity(8 * 1024);
-        for i in 0..8 * 1024 {
-            payload.push(((i * 17 + 3) % 256) as u8);
-        }
-        validate_truncated_gzip_round_trip(&payload).unwrap();
-    }
-
-    #[test]
-    fn round_trip_large_payload_crosses_32k_deflate_window() {
-        // 128 KB — larger than the 32 KB DEFLATE sliding window so
-        // the encoder hits multi-block encoding.
-        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i as u8).wrapping_mul(7)).collect();
-        validate_truncated_gzip_round_trip(&payload).unwrap();
-    }
-
-    #[test]
-    fn round_trip_highly_compressible_payload() {
-        // All zeros — DEFLATE compresses this to near-zero bytes.
-        // Previous regressions have come from zero-length DEFLATE
-        // blocks; keep this case pinned.
-        let payload = vec![0u8; 32 * 1024];
-        validate_truncated_gzip_round_trip(&payload).unwrap();
-    }
-
-    #[test]
-    fn round_trip_highly_incompressible_payload() {
-        // Deterministic "random" payload — DEFLATE output is larger
-        // than the input. Ensures the encoder handles pathological
-        // expansion without overflowing buffers.
-        let mut payload = Vec::with_capacity(1024);
-        let mut state = 0x12345_u32;
-        for _ in 0..1024 {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            payload.push((state >> 16) as u8);
-        }
-        validate_truncated_gzip_round_trip(&payload).unwrap();
-    }
-
-    #[test]
-    fn prefix8_encoder_zero_fills_first_eight_bytes() {
-        let encoded = truncated_gzip_encode_with_prefix8(b"test").unwrap();
-        assert!(encoded.len() > 8);
-        assert_eq!(&encoded[..8], &[0u8; 8]);
-        // And byte 8 is the gzip magic.
-        assert_eq!(encoded[8], 0x1f);
-        assert_eq!(encoded[9], 0x8b);
-    }
-
-    #[test]
-    fn prefix8_round_trip_includes_framing_invariant_check() {
-        for payload in [
-            &b""[..],
-            &b"a"[..],
-            &b"Global/Latest typical chunk"[..],
-            &vec![0xFFu8; 4096][..],
-        ] {
-            validate_truncated_gzip_prefix8_round_trip(payload).unwrap();
-        }
-    }
-
-    #[test]
-    fn encoded_header_is_canonical_ten_bytes() {
-        // The encoder always emits the minimal 10-byte header:
-        //   1F 8B 08 00 00 00 00 00 00 FF
-        // so every round-trip starts from the same place.
-        let encoded = truncated_gzip_encode(b"x").unwrap();
-        assert!(encoded.len() > 10);
-        assert_eq!(
-            &encoded[..10],
-            &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
-        );
-    }
-
-    #[test]
-    fn checksum_paged_stream_paths() {
-        // Partitions, Global DB streams and (#410) Formats/Latest.
-        assert!(is_checksum_paged_stream("Formats/Latest"));
-        assert!(is_checksum_paged_stream("/Formats/Latest"));
-        assert!(is_revit_paged_loader_candidate("Formats/Latest"));
-        assert!(is_checksum_paged_stream("Global/Latest"));
-        assert!(is_checksum_paged_stream("Global/ElemTable"));
-        assert!(is_checksum_paged_stream("Partitions/67"));
-        assert!(is_checksum_paged_stream("Partitions/46"));
-        assert!(is_checksum_paged_stream("/Partitions/46"));
-        assert!(!is_checksum_paged_stream("BasicFileInfo"));
-        assert!(!is_checksum_paged_stream("PartAtom"));
-        assert!(!is_checksum_paged_stream("ProjectInformation"));
-        assert!(!is_checksum_paged_stream("RevitPreview4.0"));
-    }
-
-    #[test]
-    fn strip_revit_page_checksums_cuts_full_page_trailers() {
-        let mut stored = vec![0xABu8; REVIT_PAGE_PAYLOAD_BYTES];
-        stored.extend(vec![0xCDu8; REVIT_PAGE_CHECKSUM_BYTES]);
-        stored.extend(vec![0xEFu8; 100]); // short final page
-        let clean = strip_revit_page_checksums(&stored);
-        assert_eq!(clean.len(), REVIT_PAGE_PAYLOAD_BYTES + 100);
-        assert!(
-            clean
-                .iter()
-                .take(REVIT_PAGE_PAYLOAD_BYTES)
-                .all(|&b| b == 0xAB)
-        );
-        assert!(
-            clean
-                .iter()
-                .skip(REVIT_PAGE_PAYLOAD_BYTES)
-                .all(|&b| b == 0xEF)
-        );
-        assert!(!clean.contains(&0xCD));
-    }
-
-    #[test]
-    fn strip_under_one_page_is_identity() {
-        let small = vec![1u8, 2, 3, 4, 5];
-        assert_eq!(strip_revit_page_checksums(&small), small);
-    }
-
-    #[test]
-    fn strip_exact_page_boundary_drops_only_trailer() {
-        let mut stored = vec![0x11u8; REVIT_PAGE_PAYLOAD_BYTES];
-        stored.extend(vec![0x22u8; REVIT_PAGE_CHECKSUM_BYTES]);
-        assert_eq!(stored.len(), REVIT_STORED_PAGE_BYTES);
-        let clean = strip_revit_page_checksums(&stored);
-        assert_eq!(clean, vec![0x11u8; REVIT_PAGE_PAYLOAD_BYTES]);
-    }
-
-    #[test]
-    fn strip_empty_is_empty() {
-        assert!(strip_revit_page_checksums(&[]).is_empty());
-    }
-
-    #[test]
-    fn strip_two_full_pages_plus_partial() {
-        let mut stored = Vec::new();
-        for page in 0..2 {
-            stored.extend(vec![page as u8; REVIT_PAGE_PAYLOAD_BYTES]);
-            stored.extend(vec![0xFFu8; REVIT_PAGE_CHECKSUM_BYTES]);
-        }
-        stored.extend(vec![0x33u8; 50]);
-        let clean = strip_revit_page_checksums(&stored);
-        assert_eq!(clean.len(), REVIT_PAGE_PAYLOAD_BYTES * 2 + 50);
-        assert!(clean[..REVIT_PAGE_PAYLOAD_BYTES].iter().all(|&b| b == 0));
-        assert!(
-            clean[REVIT_PAGE_PAYLOAD_BYTES..REVIT_PAGE_PAYLOAD_BYTES * 2]
-                .iter()
-                .all(|&b| b == 1)
-        );
-        assert!(
-            clean[REVIT_PAGE_PAYLOAD_BYTES * 2..]
-                .iter()
-                .all(|&b| b == 0x33)
-        );
-        assert!(!clean.contains(&0xFF));
-    }
-
-    /// Inject 353-byte trailers into a real truncated-gzip blob so the
-    /// stored layout matches Discussion #112 / issue #151, then prove
-    /// gated [`inflate_stream_at`] recovers the payload while bare inflate
-    /// drifts or fails closed — and Formats stays ungated by default.
-    #[test]
-    fn synthetic_multipage_partitions_require_strip_before_inflate() {
-        // High-entropy payload so the compressed form already crosses a
-        // full stored page (64_896 payload bytes) without a slow grow loop.
-        let mut state = 0xC0FFEE_u32;
-        let payload: Vec<u8> = (0..180_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 16) as u8
-            })
-            .collect();
-        let gzip = truncated_gzip_encode(&payload).unwrap();
-        assert!(
-            gzip.len() > REVIT_PAGE_PAYLOAD_BYTES,
-            "compressed fixture too small: {}",
-            gzip.len()
-        );
-        let paged = inject_page_checksums(&gzip);
-        assert!(
-            paged.len() >= REVIT_STORED_PAGE_BYTES,
-            "fixture must cross a page boundary"
-        );
-        assert_ne!(paged, gzip);
-
-        // Control: naive inflate on paged bytes must not round-trip.
-        // Mid-page trailers may either corrupt the stream (Err) or
-        // silently yield a wrong prefix (Ok) — both falsify recovery.
-        if let Ok(naive) = inflate_at(&paged, 0) {
-            assert_ne!(
-                naive, payload,
-                "paged bytes without strip must not decode to the original payload"
-            );
-        }
-
-        // Experiment: Partitions path strips pages first.
-        let recovered = inflate_stream_at("Partitions/46", &paged, 0).expect("strip+inflate");
-        assert_eq!(recovered, payload);
-
-        // Global DB streams are also gated.
-        assert_eq!(
-            inflate_stream_at("Global/Latest", &paged, 0).unwrap(),
-            payload
-        );
-
-        // Formats/Latest is paged too (#410).
-        assert_eq!(
-            inflate_stream_at("Formats/Latest", &paged, 0).unwrap(),
-            payload
-        );
-
-        // Small non-paged streams stay identity under prepare.
-        let small = truncated_gzip_encode(b"tiny").unwrap();
-        assert!(small.len() < REVIT_STORED_PAGE_BYTES);
-        assert_eq!(
-            inflate_stream_at("Partitions/1", &small, 0).unwrap(),
-            b"tiny"
-        );
-        // Non-paged paths must not strip — same outcome as bare inflate.
-        assert_eq!(
-            inflate_stream_at("BasicFileInfo", &paged, 0)
-                .err()
-                .map(|e| e.to_string()),
-            inflate_at(&paged, 0).err().map(|e| e.to_string()),
-            "non-paged paths must not strip"
-        );
-    }
-
-    fn inject_page_checksums(payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            payload.len() + (payload.len() / REVIT_PAGE_PAYLOAD_BYTES) * REVIT_PAGE_CHECKSUM_BYTES,
-        );
-        let mut offset = 0;
-        while offset < payload.len() {
-            let end = (offset + REVIT_PAGE_PAYLOAD_BYTES).min(payload.len());
-            out.extend_from_slice(&payload[offset..end]);
-            if end - offset == REVIT_PAGE_PAYLOAD_BYTES {
-                out.extend(std::iter::repeat_n(0x5A, REVIT_PAGE_CHECKSUM_BYTES));
-            }
-            offset = end;
-        }
-        out
-    }
-
-    /// A gzip member with its CRC32 and ISIZE trailer, as `Formats/Latest`
-    /// carries.
-    fn gzip_with_trailer(payload: &[u8]) -> Vec<u8> {
-        let mut gzip = truncated_gzip_encode(payload).unwrap();
-        let mut crc = flate2::Crc::new();
-        crc.update(payload);
-        gzip.extend_from_slice(&crc.sum().to_le_bytes());
-        gzip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        gzip
-    }
-
-    #[test]
-    fn formats_integrity_single_page_ok() {
-        let gzip = gzip_with_trailer(b"formats-single-page");
-        assert!(gzip.len() < REVIT_STORED_PAGE_BYTES);
-        let diag = diagnose_formats_latest_integrity(&gzip);
-        assert_eq!(diag.stream, "Formats/Latest");
-        assert_eq!(diag.inflated_bytes, Some(b"formats-single-page".len()));
-        assert!(!diag.page_boundary_detected);
-        assert_eq!(diag.checksum_tail_stripping, ChecksumTailStripping::Enabled);
-        assert_eq!(diag.integrity_status, FormatsIntegrityStatus::Ok);
-        assert!(diag.diagnostic_code.is_none());
-        assert!(!diag.schema_scan_truncated);
-        // Without its trailer the stream still inflates but is unverified.
-        let bare = diagnose_formats_latest_integrity(&truncated_gzip_encode(b"x").unwrap());
-        assert_eq!(bare.integrity_status, FormatsIntegrityStatus::Uncertain);
-        assert_eq!(
-            bare.diagnostic_code.as_deref(),
-            Some(RVT_FORMATS_MULTIPAGE_UNVERIFIED)
-        );
-    }
-
-    #[test]
-    fn formats_multipage_inflates_to_its_exact_payload() {
-        // #410: Formats/Latest is paged like the database streams.
-        let mut state = 0xC0FFEE_u32;
-        let payload: Vec<u8> = (0..180_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 16) as u8
-            })
-            .collect();
-        let gzip = gzip_with_trailer(&payload);
-        let paged = inject_page_checksums(&gzip);
-        assert!(
-            paged.len() >= REVIT_STORED_PAGE_BYTES,
-            "fixture must cross a page boundary"
-        );
-        assert!(is_checksum_paged_stream("Formats/Latest"));
-        assert_eq!(
-            inflate_stream_at("Formats/Latest", &paged, 0).unwrap(),
-            payload
-        );
-        let diag = diagnose_formats_latest_integrity(&paged);
-        assert!(diag.page_boundary_detected);
-        assert_eq!(diag.inflated_bytes, Some(payload.len()));
-        assert_eq!(diag.integrity_status, FormatsIntegrityStatus::Ok);
-        assert!(diag.diagnostic_code.is_none());
-    }
-
-    #[test]
-    fn formats_integrity_garbage_under_one_page_is_incomplete() {
-        let garbage = vec![0u8; 64];
-        let diag = diagnose_formats_latest_integrity(&garbage);
-        assert!(!diag.page_boundary_detected);
-        assert_eq!(diag.integrity_status, FormatsIntegrityStatus::Incomplete);
-        assert!(diag.inflated_bytes.is_none());
-        assert!(diag.schema_scanned_bytes.is_none());
-    }
 }

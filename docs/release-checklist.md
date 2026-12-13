@@ -17,7 +17,7 @@ Run the normal source checks on the release commit:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo build --all-targets
 tools/ci/verify-real-files.sh --profile ci   # real-file, CLI, contract checks; no unit tests
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p rvt
@@ -82,20 +82,21 @@ The tag publish workflow repeats the release-critical checks:
 - docs build with warnings denied;
 - viewer build + browser sample load;
 - crates.io publish;
-- PyPI/TestPyPI publish.
+- PyPI publish.
 
 ## Tag And Publish
 
-Confirm `Cargo.toml`, `rvt-py/Cargo.toml`, and Python metadata agree on
-the release version, then tag:
+Confirm every version file agrees on the release version (the list is
+`tools/ci/release_preflight.py`'s; `pyproject.toml` leaves the wheel's
+version to `rvt-py/Cargo.toml`), then tag:
 
 ```bash
 git status --short
-git tag "v${VERSION}"
+git tag -s "v${VERSION}" -m "rvt-rs ${VERSION}"
 git push origin "v${VERSION}"
 ```
 
-For TestPyPI dry runs, dispatch `Publish (crates.io + PyPI)` manually
+For TestPyPI dry runs, dispatch `publish.yml` manually
 with `test-pypi=true`. The crates.io publish job is skipped for manual
 TestPyPI runs.
 
@@ -115,15 +116,22 @@ cargo install rvt --version "$VERSION" --locked --root /tmp/rvt-crates-smoke
 /tmp/rvt-crates-smoke/bin/rvt-info "$SAMPLE"
 ```
 
-Verify the prebuilt binaries the **Release binaries** job attached to the
-GitHub Release (five archives plus `SHA256SUMS`; the job itself already
-smoke-tested four of them on native runners):
+Verify the release page the **Release binaries** job attached to the GitHub
+Release (fifteen files: five archives, the seven wheels, the sdist,
+`SHA256SUMS` and the provenance bundle; the job itself already smoke-tested
+four of the archives on native runners). `SHA256SUMS` lists every file but
+itself and the bundle from v0.16.1 on, and `--source-ref` keeps a manual run
+on a branch from passing for the tag:
 
 ```bash
 rm -rf /tmp/rvt-bin-smoke && mkdir -p /tmp/rvt-bin-smoke && cd /tmp/rvt-bin-smoke
 gh release download "v${VERSION}" --repo DrunkOnJava/rvt-rs
 test "$(ls rvt-rs-v${VERSION}-* | wc -l)" -eq 5
+test "$(ls | wc -l)" -eq 15
 shasum -a 256 -c SHA256SUMS
+for f in SHA256SUMS rvt-${VERSION}.tar.gz rvt-${VERSION}-*manylinux*x86_64*.whl; do
+  gh attestation verify "$f" -R DrunkOnJava/rvt-rs --source-ref "refs/tags/v${VERSION}"
+done
 tar -xzf "rvt-rs-v${VERSION}-aarch64-apple-darwin.tar.gz"   # or your platform's archive
 "./rvt-rs-v${VERSION}-aarch64-apple-darwin/rvt-info" "$SAMPLE"
 cd -
@@ -164,7 +172,8 @@ Verify the hosted viewer:
 
 1. Open <https://drunkonjava.github.io/rvt-rs/>.
 2. Drop the same `$SAMPLE`.
-3. Confirm the status panel reaches `loaded`.
+3. Confirm the status line reads `Loaded · N categories` and the status
+   panel's File row reads `Opened`.
 4. Download diagnostics and confirm the confidence level matches the
    CLI/Python smoke output.
 
@@ -174,15 +183,14 @@ Paste a short evidence block into the release notes:
 
 ```text
 Release verification:
-- cargo install rvt --version VERSION --locked: PASS | NOT PUBLISHED
+- cargo install rvt --version VERSION --locked: PASS
 - Python wheel install/import: PASS on Linux/macOS/Windows
 - CLI sample smoke: PASS on SAMPLE_NAME
 - Viewer sample load: PASS
-- docs.rs page: PASS | N/A (crate not on crates.io)
+- docs.rs page: PASS
 - Publish workflow run: URL
 ```
 
-If any required line is not `PASS` (or an honest `NOT PUBLISHED` /
-`N/A` where crates.io was intentionally skipped), do not announce the
+If any required line is not `PASS` (no tag skips crates.io), do not announce the
 release. Open a hotfix issue, link the failing workflow/log, and decide
 whether to yank the artifact or publish a corrected patch release.

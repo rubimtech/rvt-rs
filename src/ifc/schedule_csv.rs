@@ -2,12 +2,13 @@
 //!
 //! Two schedules, one row per element, in storey order:
 //!
-//! - [`elements_csv`]: every building element — Revit ElementId, IFC type,
-//!   level, material, placement, body size where decoded, the host wall of a
-//!   door or window, and where the body came from.
+//! - [`elements_csv`]: every building element the IFC export writes — Revit
+//!   ElementId, IFC type, level, material, placement, body size where decoded,
+//!   the host wall of a door or window, and where the body came from.
 //! - [`rooms_csv`]: every `IfcSpace` with its recovered room number, name
 //!   and, where the room's outline was read from its stored solid (RE-101),
-//!   its plan area.
+//!   its plan area, and what it is (`space_kind`: a room, an Area, a Revit
+//!   Space or a family instance written as a space, #1437).
 //!
 //! Only decoded values are written; an unknown is an empty cell, never a
 //! guess. A room that keeps its record's bounding box has no area: the area
@@ -21,7 +22,10 @@
 
 use super::IfcModel;
 use super::entities::{Extrusion, IfcEntity, ProfileDef, PropertyValue};
-use super::export_content::{ROOM_NAME_PROPERTY, ROOM_NUMBER_PROPERTY};
+use super::export_content::{
+    ROOM_NAME_PROPERTY, ROOM_NUMBER_PROPERTY, SPACE_KIND_PROPERTY, SPACE_OUTLINE_SOURCE_PROPERTY,
+};
+use super::step_writer::{Placement, associates_material, placements, storey_of};
 
 const FEET_TO_METRES: f64 = 0.3048;
 
@@ -101,10 +105,116 @@ pub fn room_columns(unit: LengthUnit) -> Vec<String> {
         format!("level_elevation_{u}"),
         format!("area_{u}2"),
         "body_source".into(),
+        "space_kind".into(),
     ]
 }
 
-/// One row per building element (rooms included, as `IFCSPACE`).
+/// The material name the elements CSV and the viewer's schedule give an
+/// element, one rule for both: the viewer's schedule read the single material
+/// alone, so a layered wall showed none there.
+pub(crate) struct MaterialNames<'a> {
+    model: &'a IfcModel,
+    // The first constituent set naming each entity, found once rather than
+    // by a search of every set for every entity.
+    constituent_set_of:
+        std::collections::HashMap<usize, &'a super::entities::MaterialConstituentSet>,
+}
+
+impl<'a> MaterialNames<'a> {
+    pub(crate) fn new(model: &'a IfcModel) -> Self {
+        let mut constituent_set_of = std::collections::HashMap::new();
+        for set in &model.material_constituent_sets {
+            for &element in &set.elements {
+                constituent_set_of.entry(element).or_insert(set);
+            }
+        }
+        Self {
+            model,
+            constituent_set_of,
+        }
+    }
+
+    /// The name of the element at `entity_index`, empty where it has none.
+    /// Same precedence as the STEP writer: profile set > layer set > single
+    /// material > constituent set, and the same elements: an `IfcSpace` has
+    /// no material (`step_writer::associates_material`, #1430), which
+    /// `rvt-ifc --revit-set-placement` gives it in the IFC and no schedule's
+    /// flag does.
+    pub(crate) fn of(
+        &self,
+        entity_index: usize,
+        ifc_type: &str,
+        material_index: Option<usize>,
+        material_layer_set_index: Option<usize>,
+        material_profile_set_index: Option<usize>,
+    ) -> String {
+        let model = self.model;
+        let holds_material = associates_material(ifc_type);
+        // A profile set names its section; its one material is the material.
+        material_profile_set_index
+            .filter(|_| holds_material)
+            .and_then(|i| model.material_profile_sets.get(i))
+            .map(|set| match set.profiles.as_slice() {
+                [profile] => model
+                    .materials
+                    .get(profile.material_index)
+                    .map_or_else(|| set.name.clone(), |m| m.name.clone()),
+                _ => set.name.clone(),
+            })
+            .or_else(|| {
+                material_layer_set_index
+                    .filter(|_| holds_material)
+                    .and_then(|i| model.material_layer_sets.get(i))
+                    .map(|m| m.name.clone())
+            })
+            .or_else(|| {
+                material_index
+                    .filter(|_| holds_material)
+                    .and_then(|i| model.materials.get(i))
+                    .map(|m| m.name.clone())
+            })
+            // Then a family instance's materials (RE-82), or a wall's layer
+            // materials where its body is not a layer set (RE-88), each
+            // once, in the order the STEP writer lists them.
+            .or_else(|| {
+                let set = self
+                    .constituent_set_of
+                    .get(&entity_index)
+                    .filter(|_| holds_material)?;
+                let mut names: Vec<&str> = Vec::new();
+                for name in set
+                    .material_indices
+                    .iter()
+                    .filter_map(|&i| model.materials.get(i).map(|m| m.name.as_str()))
+                {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                (!names.is_empty()).then(|| names.join("; "))
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// One row per building element the IFC export writes (rooms included, as
+/// `IFCSPACE`), on the storey the export puts it on.
+///
+/// Both follow [`step_writer::placements`](super::step_writer::placements),
+/// the writer's own decision, as the MCP server does. An element the export
+/// folds into the body of another element (a further piece of an element of
+/// separate loops, [`Placement::Folded`]) is not written as an element and has
+/// no row. The `level` and `level_elevation` cells are the storey of
+/// [`storey_of`]: the one the element is contained in, that of the space that
+/// contains it, that of the whole it is a part of (a stair's run, landing or
+/// stringer, or a curtain wall's member), or that of the host an opening cuts;
+/// empty where `storey_of` gives none (the export contains the element in the
+/// building only, or its chain of spaces, wholes and hosts ends in no storey).
+///
+/// The size columns describe the body the writer emits for a plain
+/// extrusion. An element with folded pieces is written with a body of several
+/// items, which one width, depth and height cannot state, so its size cells
+/// are empty.
 ///
 /// # Examples
 ///
@@ -121,13 +231,17 @@ pub fn room_columns(unit: LengthUnit) -> Vec<String> {
 pub fn elements_csv(model: &IfcModel, options: &CsvOptions) -> String {
     let unit = options.unit;
     let mut rows: Vec<(f64, String, Vec<String>)> = Vec::new();
+    // Where the export puts each element: whether it is written at all, and
+    // its storey (`step_writer::placements`).
+    let placements = placements(model);
+    let material_names = MaterialNames::new(model);
     for (entity_index, entity) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
             ifc_type,
             name,
             type_guid,
             predefined_type,
-            storey_index,
+            storey_index: _,
             material_index,
             property_set,
             location_feet,
@@ -142,53 +256,29 @@ pub fn elements_csv(model: &IfcModel, options: &CsvOptions) -> String {
         else {
             continue;
         };
-        let storey = storey_index.and_then(|i| model.building_storeys.get(i));
-        // Same precedence as the STEP writer: profile set > layer set >
-        // single material > constituent set.
-        // A profile set names its section; its one material is the material.
-        let material = material_profile_set_index
-            .and_then(|i| model.material_profile_sets.get(i))
-            .map(|set| match set.profiles.as_slice() {
-                [profile] => model
-                    .materials
-                    .get(profile.material_index)
-                    .map_or_else(|| set.name.clone(), |m| m.name.clone()),
-                _ => set.name.clone(),
-            })
-            .or_else(|| {
-                material_layer_set_index
-                    .and_then(|i| model.material_layer_sets.get(i))
-                    .map(|m| m.name.clone())
-            })
-            .or_else(|| {
-                material_index
-                    .and_then(|i| model.materials.get(i))
-                    .map(|m| m.name.clone())
-            })
-            // Then a family instance's materials (RE-82), or a wall's layer
-            // materials where its body is not a layer set (RE-88), each
-            // once, in the order the STEP writer lists them.
-            .or_else(|| {
-                let set = model
-                    .material_constituent_sets
-                    .iter()
-                    .find(|set| set.elements.contains(&entity_index))?;
-                let mut names: Vec<&str> = Vec::new();
-                for name in set
-                    .material_indices
-                    .iter()
-                    .filter_map(|&i| model.materials.get(i).map(|m| m.name.as_str()))
-                {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-                (!names.is_empty()).then(|| names.join("; "))
-            })
-            .unwrap_or_default();
+        if matches!(placements.get(entity_index), Some(Some(Placement::Folded))) {
+            continue;
+        }
+        let has_folded_pieces = model.body_pieces.get(&entity_index).is_some_and(|pieces| {
+            pieces
+                .iter()
+                .any(|piece| matches!(placements.get(*piece), Some(Some(Placement::Folded))))
+        });
+        let storey =
+            storey_of(&placements, entity_index).and_then(|i| model.building_storeys.get(i));
+        let material = material_names.of(
+            entity_index,
+            ifc_type,
+            *material_index,
+            *material_layer_set_index,
+            *material_profile_set_index,
+        );
         // Size columns describe the body the writer emits: only the
-        // extrusion path, and width / depth only for a rectangle.
-        let body_is_extrusion = solid_shape.is_none() && representation_map_index.is_none();
+        // extrusion path, and width / depth only for a rectangle. An owner
+        // with folded pieces has a body of several items, and its extrusion
+        // is the first loop alone.
+        let body_is_extrusion =
+            solid_shape.is_none() && representation_map_index.is_none() && !has_folded_pieces;
         let (width, depth, height) = match extrusion.as_ref().filter(|_| body_is_extrusion) {
             Some(e) => {
                 let (w, d) = match &e.profile_override {
@@ -228,7 +318,18 @@ pub fn elements_csv(model: &IfcModel, options: &CsvOptions) -> String {
         let cells = vec![
             text(type_guid.as_deref().unwrap_or_default()),
             text(ifc_type),
-            text(predefined_type.as_deref().unwrap_or_default()),
+            // What the export writes on the occurrence (#1692).
+            text(
+                predefined_type
+                    .as_deref()
+                    .filter(|_| {
+                        !super::category_map::predefined_type_left_out(
+                            ifc_type,
+                            model.global_ids.revit_version,
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
             text(name),
             text(storey.map(|s| s.name.as_str()).unwrap_or_default()),
             length(storey.map(|s| s.elevation_feet)),
@@ -259,12 +360,68 @@ pub fn elements_csv(model: &IfcModel, options: &CsvOptions) -> String {
 /// stored solid (RE-101) where it was.
 pub fn rooms_csv(model: &IfcModel, options: &CsvOptions) -> String {
     let unit = options.unit;
+    let rows = room_rows(model)
+        .into_iter()
+        .map(|row| {
+            let cells = vec![
+                text(&row.revit_element_id),
+                text(&row.number),
+                text(&row.name),
+                text(&row.level),
+                number(
+                    row.level_elevation_feet
+                        .map(|elevation| unit.convert(elevation)),
+                ),
+                number(row.area_square_feet.map(|area| unit.convert_area(area))),
+                text(&row.body_source),
+                text(&row.space_kind),
+            ];
+            let elevation = row.level_elevation_feet.unwrap_or(f64::INFINITY);
+            (elevation, natural_key(&row.number), cells)
+        })
+        .collect();
+    render(room_columns(unit), rows, options)
+}
+
+/// One room of [`room_rows`], in feet and square feet.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RoomRow {
+    /// The index of the room's `IfcSpace` in [`IfcModel::entities`].
+    pub entity_index: usize,
+    /// The room's Revit ElementId, empty where the export gives it none.
+    pub revit_element_id: String,
+    /// The room number, empty where it is not recovered.
+    pub number: String,
+    /// The room name, empty where it is not recovered.
+    pub name: String,
+    /// The name of the storey the room is on, empty where it has none.
+    pub level: String,
+    /// That storey's elevation.
+    pub level_elevation_feet: Option<f64>,
+    /// The plan area of the outline read from the room's stored solid, where
+    /// it was (RE-101). `None` for a room that keeps its record's bounding
+    /// box: the area of a bounding box is not the area of a room.
+    pub area_square_feet: Option<f64>,
+    /// The room's `BodySource` property, empty where it has none.
+    pub body_source: String,
+    /// The room's `SpaceOutlineSource` property, empty where it has none.
+    pub outline_source: String,
+    /// The room's `SpaceKind` property (#1437): `room`, `area`, `mep_space` or
+    /// `family_instance`, empty where it has none.
+    pub space_kind: String,
+}
+
+/// The rooms [`rooms_csv`] writes, one per `IfcSpace`, in its order: by storey
+/// elevation, then room number.
+pub fn room_rows(model: &IfcModel) -> Vec<RoomRow> {
     let mut rows = Vec::new();
-    for entity in &model.entities {
+    // The storey the export puts a room in (`step_writer::placements`).
+    let placements = placements(model);
+    for (entity_index, entity) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
             ifc_type,
             type_guid,
-            storey_index,
             property_set,
             extrusion,
             ..
@@ -285,27 +442,39 @@ pub fn rooms_csv(model: &IfcModel, options: &CsvOptions) -> String {
                 _ => String::new(),
             }
         };
-        let storey = storey_index.and_then(|i| model.building_storeys.get(i));
-        let number_cell = property(ROOM_NUMBER_PROPERTY);
-        let cells = vec![
-            text(type_guid.as_deref().unwrap_or_default()),
-            text(&number_cell),
-            text(&property(ROOM_NAME_PROPERTY)),
-            text(storey.map(|s| s.name.as_str()).unwrap_or_default()),
-            number(storey.map(|s| unit.convert(s.elevation_feet))),
-            number(
-                (property("ProfileSource")
-                    == crate::partition_room_boundaries::ROOM_OUTLINE_SOURCE)
-                    .then(|| extrusion.as_ref().and_then(outline_area_square_feet))
-                    .flatten()
-                    .map(|area| unit.convert_area(area)),
-            ),
-            text(&property("BodySource")),
-        ];
-        let elevation = storey.map_or(f64::INFINITY, |s| s.elevation_feet);
-        rows.push((elevation, natural_key(&number_cell), cells));
+        let storey =
+            storey_of(&placements, entity_index).and_then(|i| model.building_storeys.get(i));
+        let area_square_feet = (property("ProfileSource")
+            == crate::partition_room_boundaries::ROOM_OUTLINE_SOURCE
+            || property("ProfileSource")
+                == crate::partition_room_boundaries::ROOM_OUTLINE_SOURCE_FACES
+            || property("ProfileSource")
+                == crate::partition_room_boundaries::ROOM_OUTLINE_SOURCE_EDGES
+            || property("ProfileSource") == crate::partition_area_records::AREA_BOUNDARY_SOURCE
+            || property("ProfileSource") == crate::partition_area_records::AREA_TOPOLOGY_SOURCE)
+            .then(|| extrusion.as_ref().and_then(outline_area_square_feet))
+            .flatten();
+        rows.push(RoomRow {
+            entity_index,
+            revit_element_id: type_guid.clone().unwrap_or_default(),
+            number: property(ROOM_NUMBER_PROPERTY),
+            name: property(ROOM_NAME_PROPERTY),
+            level: storey.map(|s| s.name.clone()).unwrap_or_default(),
+            level_elevation_feet: storey.map(|s| s.elevation_feet),
+            area_square_feet,
+            body_source: property("BodySource"),
+            outline_source: property(SPACE_OUTLINE_SOURCE_PROPERTY),
+            space_kind: property(SPACE_KIND_PROPERTY),
+        });
     }
-    render(room_columns(unit), rows, options)
+    rows.sort_by(|a, b| {
+        let elevation = |row: &RoomRow| row.level_elevation_feet.unwrap_or(f64::INFINITY);
+        elevation(a)
+            .partial_cmp(&elevation(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| natural_key(&a.number).cmp(&natural_key(&b.number)))
+    });
+    rows
 }
 
 /// The plan area of a body's polygon profile, its voids taken out.
@@ -323,6 +492,22 @@ fn outline_area_square_feet(extrusion: &Extrusion) -> Option<f64> {
         ProfileDef::ArbitraryClosed { points } => Some(ring(points)),
         ProfileDef::ArbitraryWithVoids { points, voids } => {
             Some(ring(points) - voids.iter().map(|void| ring(void)).sum::<f64>())
+        }
+        // Lines and arcs: the arcs count as themselves, not as their chords.
+        ProfileDef::IndexedPolyCurve { points, segments } => {
+            let outer = super::entities::IndexedCurve {
+                points: points.clone(),
+                segments: segments.clone(),
+            };
+            super::export_content::curve_area_length(&outer).map(|(area, _)| area.abs())
+        }
+        ProfileDef::IndexedPolyCurveWithVoids { outer, voids } => {
+            let (area, _) = super::export_content::curve_area_length(outer)?;
+            let mut net = area.abs();
+            for void in voids {
+                net -= super::export_content::curve_area_length(void)?.0.abs();
+            }
+            Some(net)
         }
         _ => None,
     }
@@ -380,11 +565,7 @@ fn natural_key(s: &str) -> String {
 
 /// A text cell: formula-neutralised, then RFC 4180-escaped.
 fn text(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        escape(&format!("'{value}"))
-    } else {
-        escape(value)
-    }
+    crate::cli::csv_text(value)
 }
 
 fn escape(value: &str) -> String {

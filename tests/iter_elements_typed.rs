@@ -3,8 +3,9 @@
 //! - Tier1 synthetics: fail-closed honesty (no invented ArcWalls /
 //!   Levels / Materials / Floors / openings; HostObjAttr never on
 //!   production path).
-//! - Optional magnetar project corpus: ArcWalls, Levels, Materials, and
-//!   (2024) ArcWallRectOpening rows when `RVT_PROJECT_CORPUS_DIR` is set.
+//! - Optional magnetar project corpus: ArcWalls, Levels and Materials
+//!   when `RVT_PROJECT_CORPUS_DIR` is set, and no 2024 opening-index rows,
+//!   which name system elements, not openings (RE-376).
 //!   Floors and rooms come from element records only, so a 2023 file
 //!   yields none.
 
@@ -12,9 +13,6 @@ use std::path::{Path, PathBuf};
 
 use rvt::elements::MVP_TYPED_CLASSES;
 use rvt::elements::typed_json::is_mvp_typed_class;
-use rvt::geometry::{
-    recover_level_elevation, recover_wall_location_curve, recover_wall_location_curve_from_arc_wall,
-};
 use rvt::walker::{self, PRODUCTION_ELEMENT_MIN_SCORE};
 use rvt::{RevitFile, elements};
 
@@ -116,7 +114,10 @@ fn decode_instance_prefer_typed_fails_closed_for_mvp_wrong_schema() {
 }
 
 #[test]
-fn einhoven_iter_elements_yields_typed_arcwalls_with_location_curves() {
+fn einhoven_iter_elements_yields_its_curtain_wall_and_panels() {
+    // RE-440: Einhoven's elements are one basic wall, one curtain wall whose
+    // 24 cells each hold a panel, and two windows. The 24 standard ArcWall
+    // pattern matches are none of them walls and are not elements.
     let Some(project_dir) = project_dir() else {
         eprintln!("skipping: RVT_PROJECT_CORPUS_DIR unset");
         return;
@@ -137,23 +138,28 @@ fn einhoven_iter_elements_yields_typed_arcwalls_with_location_curves() {
         "production must filter HostObjAttr: {:?}",
         elements.iter().map(|e| &e.class).collect::<Vec<_>>()
     );
-
-    let arcwalls: Vec<_> = elements.iter().filter(|e| e.class == "ArcWall").collect();
     assert!(
-        arcwalls.len() >= 20,
-        "expected ≥20 ArcWall DecodedElements from production iter_elements, got {}",
-        arcwalls.len()
+        elements.iter().all(|e| e.class != "ArcWall"),
+        "no pattern match is a wall"
     );
-
-    let mut curves = 0usize;
-    for el in &arcwalls {
-        if recover_wall_location_curve(el).is_recovered() {
-            curves += 1;
-        }
-    }
-    assert!(
-        curves >= 20,
-        "expected ≥20 recovered wall location curves from ArcWall fields, got {curves}"
+    let ids = |class: &str| -> Vec<u32> {
+        let mut ids: Vec<u32> = elements
+            .iter()
+            .filter(|e| e.class == class)
+            .filter_map(|e| e.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(ids("Wall"), [2808]);
+    assert_eq!(ids("CurtainWall"), [7187]);
+    assert_eq!(ids("Window").len(), 2);
+    assert_eq!(
+        ids("CurtainWallPanel"),
+        [
+            7197, 7290, 7292, 7294, 7300, 7301, 7302, 7303, 8574, 8575, 8579, 8580, 8638, 8639,
+            8640, 8641, 8642, 8643, 8681, 8682, 8683, 8684, 8685, 8686
+        ]
     );
 
     let mut diag_rf = RevitFile::open(&path).unwrap();
@@ -167,10 +173,8 @@ fn einhoven_iter_elements_yields_typed_arcwalls_with_location_curves() {
     );
 
     eprintln!(
-        "iter_elements Einhoven ok · total={} · arcwalls={} · curves={} · production_min_score={PRODUCTION_ELEMENT_MIN_SCORE}",
-        elements.len(),
-        arcwalls.len(),
-        curves
+        "iter_elements Einhoven ok · total={} · production_min_score={PRODUCTION_ELEMENT_MIN_SCORE}",
+        elements.len()
     );
 }
 
@@ -190,25 +194,10 @@ fn einhoven_partition_schema_mvp_levels_materials_floors() {
     let version = rf.basic_file_info().unwrap().version;
     assert_eq!(version, 2023);
 
+    // RE-440: no ArcWall pattern match is a wall, so the scan keeps none.
     let scan =
         rvt::research::partition_arc_walls::scan_partition_arc_walls(&mut rf, version).unwrap();
-    assert!(scan.walls.len() >= 20);
-    let mut recovered_curves = 0usize;
-    let mut with_elevation = 0usize;
-    for wall in &scan.walls {
-        let typed = elements::arc_wall::from_partition_arc_wall(wall);
-        let loc = recover_wall_location_curve_from_arc_wall(&typed);
-        assert!(loc.line_length_feet().unwrap_or(0.0) > 0.0);
-        recovered_curves += 1;
-        if typed.base_elevation_feet.is_some() {
-            with_elevation += 1;
-        }
-    }
-    assert_eq!(recovered_curves, scan.walls.len());
-    assert!(
-        with_elevation >= 15,
-        "expected most ArcWall trailers to carry base elevation, got {with_elevation}"
-    );
+    assert!(scan.walls.is_empty());
 
     let mut rf2 = RevitFile::open(&path).unwrap();
     let decoded: Vec<_> = walker::iter_elements(&mut rf2).unwrap().collect();
@@ -223,25 +212,13 @@ fn einhoven_partition_schema_mvp_levels_materials_floors() {
         .filter(|e| e.class == "ArcWallRectOpening")
         .collect();
 
-    // Levels: elevation-derived storeys merge into production iter_elements.
+    // Levels: none is invented from base elevations (RE-440). The one Level,
+    // `Level 1`, is the export's storey, read from its record as on every
+    // other 2015 to 2027 project, none of which yields a Level element here.
     assert!(
-        levels.len() >= 2,
-        "expected ≥2 Level DecodedElements from partition storeys, got {}",
+        levels.is_empty(),
+        "no Level element from wall elevations, got {}",
         levels.len()
-    );
-    let mut level_elevations = 0usize;
-    for level in &levels {
-        let l = elements::level::Level::from_decoded(level);
-        assert!(l.name.is_some(), "Level must carry a name");
-        let outcome = recover_level_elevation(&l);
-        if outcome.is_recovered() {
-            assert!(outcome.as_recovered().unwrap().elevation_feet.is_finite());
-            level_elevations += 1;
-        }
-    }
-    assert!(
-        level_elevations >= 2,
-        "expected ≥2 Levels with recovered elevations, got {level_elevations}"
     );
 
     // Materials: strict partition display names.
@@ -274,12 +251,7 @@ fn einhoven_partition_schema_mvp_levels_materials_floors() {
     );
 
     eprintln!(
-        "partition MVP Einhoven ok · arcwalls={} · curves={} · elev={} · levels={} · level_elev={} · materials={} · doors={} · windows={}",
-        scan.walls.len(),
-        recovered_curves,
-        with_elevation,
-        levels.len(),
-        level_elevations,
+        "partition MVP Einhoven ok · materials={} · doors={} · windows={}",
         materials.len(),
         doors.len(),
         windows.len()
@@ -310,17 +282,6 @@ fn core_interior_2024_rect_openings_not_fake_doors() {
     let mvp =
         rvt::research::partition_schema_mvp::recover_partition_schema_mvp(&mut rf, version, limits)
             .expect("mvp");
-    assert!(
-        mvp.rect_openings.len() >= 50,
-        "expected ≥50 ArcWallRectOpening index rows on 2024 Core Interior, got {}",
-        mvp.rect_openings.len()
-    );
-    assert!(
-        mvp.rect_openings
-            .iter()
-            .all(|e| e.class == "ArcWallRectOpening"),
-        "opening index must not be relabeled as Door/Window"
-    );
     // Typed Wall / Door / Window come from the partition element-record
     // carrier (#211), never from the opening index or a schema-field
     // decode — RE-19's negative stands and is asserted by provenance
@@ -346,41 +307,16 @@ fn core_interior_2024_rect_openings_not_fake_doors() {
             );
         }
     }
-    assert!(
+    // RE-376: the 2024 rows RE-15 read as an opening index name system
+    // elements (ConceptualConstructionType, GStyleElem, ...), none of the
+    // elements that cut this file's walls, so none is an element.
+    assert_eq!(
         decoded
             .iter()
             .filter(|e| e.class == "ArcWallRectOpening")
-            .count()
-            >= 50,
-        "RE-19: openings must remain class ArcWallRectOpening in production iter_elements"
-    );
-    let mut elem_confirmed = 0usize;
-    for opening in &mvp.rect_openings {
-        let a_ok = opening.fields.iter().any(|(n, v)| {
-            matches!(
-                (n.as_str(), v),
-                (
-                    "m_related_id_a_in_elem_table",
-                    walker::InstanceField::Bool(true)
-                )
-            )
-        });
-        let b_ok = opening.fields.iter().any(|(n, v)| {
-            matches!(
-                (n.as_str(), v),
-                (
-                    "m_related_id_b_in_elem_table",
-                    walker::InstanceField::Bool(true)
-                )
-            )
-        });
-        if a_ok && b_ok {
-            elem_confirmed += 1;
-        }
-    }
-    assert!(
-        elem_confirmed >= 50,
-        "expected ≥50 openings with both related ids in ElemTable, got {elem_confirmed}"
+            .count(),
+        0,
+        "RE-376: the opening-index rows are not openings"
     );
     // Materials still surface from strings even when ArcWall standard
     // decode is version-gated off.
@@ -391,9 +327,7 @@ fn core_interior_2024_rect_openings_not_fake_doors() {
     );
 
     eprintln!(
-        "2024 Core Interior MVP ok · openings={} · elem_confirmed={} · materials={} · levels={} · slabs={} · rooms={}",
-        mvp.rect_openings.len(),
-        elem_confirmed,
+        "2024 Core Interior MVP ok · materials={} · levels={} · slabs={} · rooms={}",
         mvp.materials.len(),
         mvp.levels.len(),
         mvp.slabs.len(),

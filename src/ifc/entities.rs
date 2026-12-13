@@ -49,9 +49,10 @@ pub enum IfcEntity {
         #[serde(default)]
         predefined_type: Option<String>,
         /// Index into `IfcModel.building_storeys` — which storey
-        /// contains this element. `None` means the writer should
-        /// default it to the first storey (common when the element's
-        /// `level_id` wasn't resolved yet).
+        /// contains this element. `None`, or an index past the storeys,
+        /// leaves it in no storey: the writer places it and contains it in
+        /// the building (RE-27, #267), rather than in a storey it was never
+        /// bound to.
         #[serde(default)]
         storey_index: Option<usize>,
         /// Index into `IfcModel.materials` — which material this
@@ -214,6 +215,10 @@ pub enum IfcEntity {
         location_feet: Option<[f64; 3]>,
         #[serde(default)]
         direction: Option<[f64; 3]>,
+        /// The IFC4 `SystemType` (`IfcDistributionSystemEnum`), where its
+        /// connector's system is read (RE-371).
+        #[serde(default)]
+        system_type: Option<String>,
     },
     /// An MEP system (RE-162, #528): the Revit system element `id`, named
     /// `name`, grouping the building elements at `members` (indices into
@@ -277,6 +282,68 @@ pub enum IfcEntity {
         outline_feet: Vec<(f64, f64)>,
         depth_feet: f64,
     },
+    /// The opening an element cuts in the wall at `host` (an index into
+    /// `IfcModel::entities`) besides the one a door or window fills: a
+    /// rectangular wall opening's, a fire hose cabinet's, a door's in a
+    /// second wall and a curtain wall's, voiding the wall with no filling
+    /// element, as Revit's export writes it (RE-321, #1165). `tag` is the
+    /// cutting element's ElementId and `name` the wall's. Placed as a
+    /// [`IfcEntity::WallProfileOpening`] is: `outline_feet` in the wall's
+    /// vertical plane, extruded `thickness_feet` centred on the plane
+    /// `plane_offset_feet` to the axis's left of the placement's origin. It
+    /// is the `number`th opening of its wall, and `cutter_global_id` is the
+    /// GlobalId of the cutting element, which Revit hashes with that number
+    /// and the wall's GlobalId into the opening's own (revit-ifc's
+    /// `OpeningUtil`). Its `Pset_OpeningElementCommon.Reference` is the type
+    /// name of the entity at `reference_from`; `recess` says it does not pass
+    /// through the wall; `quantities` says its `Qto_OpeningElementBaseQuantities`
+    /// holds `Width` too. `Height` and `Depth` are written on every one whose
+    /// wall has its `Qto_WallBaseQuantities.Width`: no opening of a measured
+    /// export lacks a `Depth` Revit writes. With base quantities off neither
+    /// the wall nor the opening has a quantity set, as in Revit's export
+    /// (#1947).
+    WallCutOpening {
+        host: usize,
+        number: u32,
+        tag: String,
+        name: String,
+        cutter_global_id: Option<String>,
+        reference_from: usize,
+        outline_feet: Vec<(f64, f64)>,
+        axis_turn_radians: f64,
+        plane_offset_feet: f64,
+        thickness_feet: f64,
+        recess: bool,
+        quantities: bool,
+    },
+    /// A pocket of the edited elevation profile of the wall at `host` against
+    /// the profile's convex hull: the opening Revit's export writes for it
+    /// (#1607, RE-380), tagged with the ElementId of the first of the
+    /// profile's lines it follows, walking the outline counter-clockwise. Placed as a [`IfcEntity::WallProfileOpening`] is. It
+    /// is not written as it stands: the pass that makes the profile's cut in the
+    /// wall's body turns it into a [`IfcEntity::WallProfileOpening`] once it
+    /// has, so that the openings a wall carries are Revit's.
+    // Tracker: B55.
+    WallProfilePocket {
+        host: usize,
+        tag: String,
+        name: String,
+        outline_feet: Vec<(f64, f64)>,
+        axis_turn_radians: f64,
+        plane_offset_feet: f64,
+        thickness_feet: f64,
+    },
+    /// The properties of `set`, a set IFC4 gives an `IfcOpeningElement`
+    /// (`Pset_OpeningElementCommon`), that the parameters of the building
+    /// element at `element` (an index into `IfcModel::entities`) name: a
+    /// door's `FireExit`. Revit's export gives each opening an element cuts
+    /// in a wall besides the one it fills the properties of its cutter's own
+    /// sets, as revit-ifc's `OpeningUtil.CreateOpening` hands the cutter to
+    /// the opening's property sets (CLEANROOM.md source 5; RE-386). The writer
+    /// adds these to the set of the same name of each
+    /// [`IfcEntity::WallCutOpening`] whose `reference_from` is `element`, and
+    /// writes them nowhere else.
+    CutterOpeningSet { element: usize, set: PropertySet },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,104 +467,6 @@ impl Extrusion {
         }
     }
 
-    /// T-shape profile (structural tee, WT/ST/MT cut from I-beams).
-    /// Emits `IFCTShapeProfileDef`.
-    pub fn t_shape(
-        overall_depth_feet: f64,
-        flange_width_feet: f64,
-        web_thickness_feet: f64,
-        flange_thickness_feet: f64,
-        height_feet: f64,
-    ) -> Self {
-        Self {
-            width_feet: flange_width_feet,
-            depth_feet: overall_depth_feet,
-            height_feet,
-            profile_override: Some(ProfileDef::TShape {
-                overall_depth_feet,
-                flange_width_feet,
-                web_thickness_feet,
-                flange_thickness_feet,
-            }),
-        }
-    }
-
-    /// L-shape (angle) profile — equal-leg when `width == depth`.
-    /// Emits `IFCLShapeProfileDef`.
-    pub fn l_shape(
-        overall_depth_feet: f64,
-        overall_width_feet: f64,
-        thickness_feet: f64,
-        height_feet: f64,
-    ) -> Self {
-        Self {
-            width_feet: overall_width_feet,
-            depth_feet: overall_depth_feet,
-            height_feet,
-            profile_override: Some(ProfileDef::LShape {
-                overall_depth_feet,
-                overall_width_feet,
-                thickness_feet,
-            }),
-        }
-    }
-
-    /// U-shape (channel) profile. Emits `IFCUShapeProfileDef`.
-    pub fn u_shape(
-        overall_depth_feet: f64,
-        flange_width_feet: f64,
-        web_thickness_feet: f64,
-        flange_thickness_feet: f64,
-        height_feet: f64,
-    ) -> Self {
-        Self {
-            width_feet: flange_width_feet,
-            depth_feet: overall_depth_feet,
-            height_feet,
-            profile_override: Some(ProfileDef::UShape {
-                overall_depth_feet,
-                flange_width_feet,
-                web_thickness_feet,
-                flange_thickness_feet,
-            }),
-        }
-    }
-
-    /// Rectangular hollow section (HSS tube). Emits
-    /// `IFCRectangleHollowProfileDef`.
-    pub fn rectangle_hollow(
-        overall_width_feet: f64,
-        overall_depth_feet: f64,
-        wall_thickness_feet: f64,
-        height_feet: f64,
-    ) -> Self {
-        Self {
-            width_feet: overall_width_feet,
-            depth_feet: overall_depth_feet,
-            height_feet,
-            profile_override: Some(ProfileDef::RectangleHollow {
-                overall_width_feet,
-                overall_depth_feet,
-                wall_thickness_feet,
-            }),
-        }
-    }
-
-    /// Circular hollow section (round HSS pipe). Emits
-    /// `IFCCIRCLEHOLLOWPROFILEDEF`.
-    pub fn circle_hollow(radius_feet: f64, wall_thickness_feet: f64, height_feet: f64) -> Self {
-        let diameter = radius_feet * 2.0;
-        Self {
-            width_feet: diameter,
-            depth_feet: diameter,
-            height_feet,
-            profile_override: Some(ProfileDef::CircleHollow {
-                radius_feet,
-                wall_thickness_feet,
-            }),
-        }
-    }
-
     /// Arbitrary closed polyline profile (e.g. curtain-mullion
     /// cross-section, custom sketched shape). Emits
     /// `IFCArbitraryClosedProfileDef` + an `IFCPOLYLINE` as the
@@ -523,23 +492,6 @@ impl Extrusion {
             height_feet,
             profile_override: Some(ProfileDef::ArbitraryClosed { points }),
         }
-    }
-
-    /// Extrusion of an arbitrary closed polygon with holes
-    /// (`IFCArbitraryProfileDefWithVoids`). `width_feet` /
-    /// `depth_feet` are set from the **outer** polygon's plan
-    /// bounding box, so a consumer that ignores the override still
-    /// reads a sane envelope.
-    pub fn arbitrary_with_voids(
-        points: Vec<(f64, f64)>,
-        voids: Vec<Vec<(f64, f64)>>,
-        height_feet: f64,
-    ) -> Self {
-        let mut base = Self::arbitrary_closed(points, height_feet);
-        if let Some(ProfileDef::ArbitraryClosed { points }) = base.profile_override.take() {
-            base.profile_override = Some(ProfileDef::ArbitraryWithVoids { points, voids });
-        }
-        base
     }
 }
 
@@ -622,6 +574,19 @@ pub enum SolidShape {
         axis_direction: [f64; 3],
         /// Sweep angle in radians. 2π = full rotation (dome /
         /// turned column / sphere-of-revolution).
+        angle_radians: f64,
+    },
+    /// An analytic revolution of a radial/axial profile in its own frame.
+    /// Profile X is radius, profile Y is distance along `axis_direction`.
+    /// IFC places that XY plane at `origin_feet`, with X along
+    /// `radial_direction`, and revolves about local +Y. A nonzero starting
+    /// angle is represented by rotating `radial_direction` before construction.
+    PlacedRevolvedArea {
+        profile: ProfileDef,
+        origin_feet: [f64; 3],
+        axis_direction: [f64; 3],
+        radial_direction: [f64; 3],
+        /// Positive sweep, at most one full turn, in radians.
         angle_radians: f64,
     },
     /// CSG combination of two nested solids. Emits
@@ -934,6 +899,18 @@ pub struct OpeningCut {
     pub z_range_feet: Option<[f64; 2]>,
 }
 
+/// A door's or window's `OverallWidth` and `OverallHeight`, feet.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FillerSize {
+    pub width_feet: f64,
+    pub height_feet: f64,
+    /// Whether its symbol cuts an outline in its host (RE-215): Revit's export
+    /// draws its opening as an extrusion of it and gives that opening a
+    /// `Depth` (RE-244). A size read any other way leaves this unset.
+    #[serde(default)]
+    pub cut_loop: bool,
+}
+
 /// A family instance's materials (RE-82): IFC4 `IfcMaterialConstituentSet`,
 /// unnamed, with one `IfcMaterialConstituent` per material, named after it
 /// and in the category "Materials", as Revit's export writes them. A wall
@@ -961,15 +938,6 @@ pub struct MaterialLayerSetUsage {
     pub direction: LayerSetDirection,
     pub positive: bool,
     pub offset_feet: f64,
-}
-
-impl MaterialLayerSet {
-    /// Total thickness in feet (sum of layer thicknesses). Useful
-    /// for sanity-checking that the declared wall thickness matches
-    /// the layer-set composition.
-    pub fn total_thickness_feet(&self) -> f64 {
-        self.layers.iter().map(|l| l.thickness_feet).sum()
-    }
 }
 
 /// One material assigned to a structural profile in a
@@ -1087,6 +1055,8 @@ pub enum ForgeUnit {
     Kilometers,
     Inches,
     Feet,
+    /// US survey feet: 1200/3937 m.
+    UsSurveyFeet,
     Yards,
     Miles,
 
@@ -1118,9 +1088,14 @@ pub enum ForgeUnit {
     // ---- Mass ----
     Kilograms,
     Grams,
+    /// Metric tonnes.
+    Tonnes,
     Pounds,
+    /// US (short) tons.
+    UsTons,
 
     // ---- Time ----
+    Milliseconds,
     Seconds,
     Minutes,
     Hours,
@@ -1229,10 +1204,15 @@ impl ForgeUnit {
             "millimeters" | "mm" => ForgeUnit::Millimeters,
             "centimeters" | "cm" => ForgeUnit::Centimeters,
             "decimeters" | "dm" => ForgeUnit::Decimeters,
-            "meters" | "m" => ForgeUnit::Meters,
+            // Revit's metres-and-centimetres format shows metres.
+            "meters" | "m" | "meterscentimeters" => ForgeUnit::Meters,
             "kilometers" | "km" => ForgeUnit::Kilometers,
-            "inches" | "in" => ForgeUnit::Inches,
-            "feet" | "ft" | "fractionalinches" | "feetandfractionalinches" => ForgeUnit::Feet,
+            // Fractional inches are inches; feet and fractional inches
+            // (`feetFractionalInches`, Revit's default imperial length)
+            // are feet.
+            "inches" | "in" | "fractionalinches" => ForgeUnit::Inches,
+            "feet" | "ft" | "feetfractionalinches" | "feetandfractionalinches" => ForgeUnit::Feet,
+            "ussurveyfeet" => ForgeUnit::UsSurveyFeet,
             "yards" | "yd" => ForgeUnit::Yards,
             "miles" | "mi" => ForgeUnit::Miles,
             "squaremillimeters" => ForgeUnit::SquareMillimeters,
@@ -1252,11 +1232,15 @@ impl ForgeUnit {
             "liters" | "litres" => ForgeUnit::Liters,
             "usgallons" | "gallons" => ForgeUnit::UsGallons,
             "radians" | "rad" => ForgeUnit::Radians,
-            "degrees" | "deg" => ForgeUnit::Degrees,
+            // Degrees, minutes and seconds are a format of degrees.
+            "degrees" | "deg" | "degreesminutes" => ForgeUnit::Degrees,
             "grads" | "gradians" => ForgeUnit::Grads,
             "kilograms" | "kg" => ForgeUnit::Kilograms,
             "grams" | "g" => ForgeUnit::Grams,
+            "tonnes" => ForgeUnit::Tonnes,
+            "ustonnesmass" => ForgeUnit::UsTons,
             "pounds" | "lb" | "lbs" | "poundsmass" => ForgeUnit::Pounds,
+            "milliseconds" | "ms" => ForgeUnit::Milliseconds,
             "seconds" | "s" => ForgeUnit::Seconds,
             "minutes" | "min" => ForgeUnit::Minutes,
             "hours" | "hr" | "h" => ForgeUnit::Hours,
@@ -1308,6 +1292,12 @@ impl ForgeUnit {
                 unit_type: Length,
                 derived_name: "FOOT",
                 factor_to_si: 0.3048,
+                si_base_name: "METRE",
+            }),
+            ForgeUnit::UsSurveyFeet => Some(IfcUnitEmission::ConversionBased {
+                unit_type: Length,
+                derived_name: "US SURVEY FOOT",
+                factor_to_si: 1200.0 / 3937.0,
                 si_base_name: "METRE",
             }),
             ForgeUnit::Yards => Some(IfcUnitEmission::ConversionBased {
@@ -1433,23 +1423,41 @@ impl ForgeUnit {
                 si_base_name: "RADIAN",
             }),
             // Mass
+            // IFC's SI mass unit is the gram, with a prefix: a kilogram is
+            // KILO GRAM, as the IFC's own unit assignment writes it.
             ForgeUnit::Kilograms => Some(IfcUnitEmission::Si {
                 unit_type: Mass,
-                prefix: None,
+                prefix: Some("KILO"),
                 name: "GRAM",
             }),
             ForgeUnit::Grams => Some(IfcUnitEmission::Si {
                 unit_type: Mass,
-                prefix: Some("MILLI"),
+                prefix: None,
+                name: "GRAM",
+            }),
+            ForgeUnit::Tonnes => Some(IfcUnitEmission::Si {
+                unit_type: Mass,
+                prefix: Some("MEGA"),
                 name: "GRAM",
             }),
             ForgeUnit::Pounds => Some(IfcUnitEmission::ConversionBased {
                 unit_type: Mass,
                 derived_name: "POUND",
-                factor_to_si: 0.453_592_37,
+                factor_to_si: 453.592_37,
+                si_base_name: "GRAM",
+            }),
+            ForgeUnit::UsTons => Some(IfcUnitEmission::ConversionBased {
+                unit_type: Mass,
+                derived_name: "SHORT TON",
+                factor_to_si: 907_184.74,
                 si_base_name: "GRAM",
             }),
             // Time
+            ForgeUnit::Milliseconds => Some(IfcUnitEmission::Si {
+                unit_type: Time,
+                prefix: Some("MILLI"),
+                name: "SECOND",
+            }),
             ForgeUnit::Seconds => Some(IfcUnitEmission::Si {
                 unit_type: Time,
                 prefix: None,
@@ -1493,12 +1501,32 @@ impl PropertySet {
     /// and it applies `Pset_AirSideSystemInformation` to spaces and zones
     /// only, its `Name` that of the air-side system (#822).
     pub fn storey_sets() -> Vec<PropertySet> {
+        Self::storey_sets_for(None)
+    }
+
+    /// [`Self::storey_sets`] with what the storey's Level gives
+    /// (`properties`, W7, RE-275): the name of its type as `Reference`, and
+    /// the value of its yes/no parameter `EntranceLevel`.
+    pub fn storey_sets_for(properties: Option<&StoreyProperties>) -> Vec<PropertySet> {
+        let mut set = vec![Property {
+            name: "AboveGround".into(),
+            value: PropertyValue::Logical(None),
+        }];
+        if let Some(reference) = properties.and_then(|properties| properties.reference.as_ref()) {
+            set.push(Property {
+                name: "Reference".into(),
+                value: PropertyValue::Identifier(reference.clone()),
+            });
+        }
+        if let Some(entrance) = properties.and_then(|properties| properties.entrance_level) {
+            set.push(Property {
+                name: "EntranceLevel".into(),
+                value: PropertyValue::Boolean(entrance),
+            });
+        }
         vec![PropertySet {
             name: "Pset_BuildingStoreyCommon".into(),
-            properties: vec![Property {
-                name: "AboveGround".into(),
-                value: PropertyValue::Logical(None),
-            }],
+            properties: set,
         }]
     }
 
@@ -1519,6 +1547,18 @@ impl PropertySet {
             ],
         }
     }
+}
+
+/// What a storey's Level gives beyond its name and elevation (W7, RE-275).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StoreyProperties {
+    /// The name of the Level's type, which Revit's export writes as
+    /// `Pset_BuildingStoreyCommon.Reference`.
+    pub reference: Option<String>,
+    /// The Level's yes/no parameter `Pset_BuildingStoreyCommon.EntranceLevel`
+    /// (or `EntranceLevel`), where it holds a value.
+    pub entrance_level: Option<bool>,
 }
 
 /// A single property inside a [`PropertySet`].
@@ -1610,6 +1650,8 @@ pub enum PropertyValue {
     /// An electric current in amperes. Maps to `IfcElectricCurrentMeasure`
     /// (RE-210).
     ElectricCurrent(f64),
+    /// A ratio. Maps to `IfcRatioMeasure`, as a duct's `Slope` (RE-371).
+    Ratio(f64),
     /// A list of values: the writer emits an `IfcPropertyListValue`, as
     /// standard property sets declare for some properties.
     List(Vec<PropertyValue>),
@@ -1676,6 +1718,7 @@ impl PropertyValue {
             PropertyValue::Power(w) => format!("IFCPOWERMEASURE({w:.6})"),
             PropertyValue::ElectricVoltage(v) => format!("IFCELECTRICVOLTAGEMEASURE({v:.6})"),
             PropertyValue::ElectricCurrent(i) => format!("IFCELECTRICCURRENTMEASURE({i:.6})"),
+            PropertyValue::Ratio(r) => format!("IFCRATIOMEASURE({r:.6})"),
             PropertyValue::List(items) => format!(
                 "({})",
                 items

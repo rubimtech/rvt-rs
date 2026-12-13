@@ -56,6 +56,7 @@
 //! singleton trailer (177 B) documented in
 //! `reports/element-framing/RE-15-arcwall-trailer-synthesis.md`.
 
+use crate::le_bytes;
 use crate::walker::{WalkerLimitHit, WalkerLimits};
 use crate::{Error, Result};
 
@@ -111,8 +112,9 @@ pub const ARC_WALL_STANDARD_SUPPORTED_REVIT_VERSIONS: &[u32] = &[2023];
 #[non_exhaustive]
 pub struct ArcWallTrailer {
     /// ElementId at `+0x10e`, accepted only when it equals the echo
-    /// at `+0x11c` and is not a null/max sentinel. 23/24 Einhoven
-    /// standard walls validate; all 23 hit `Global/ElemTable`.
+    /// at `+0x11c` and is not a null/max sentinel. RE-15 measured the
+    /// two equal on 22 of 24 Einhoven standard walls, and the id in
+    /// `Global/ElemTable` on 23 of 24.
     pub element_id: Option<crate::ElementId>,
     /// Shared u32 at `+0xfe`. Constant `0x217a` across all 24 Einhoven
     /// standard walls and present in ElemTable — interpreted as a
@@ -301,33 +303,20 @@ impl ArcWallRecord {
             buf[offset + 0x0f],
         ]);
 
+        // Through `le_bytes`, which refuses a number no model holds (#1845).
+        let coord = |at: usize| {
+            le_bytes::f64_at(buf, at).ok_or_else(|| Error::Malformed {
+                what: "ArcWall record",
+                detail: format!("the coordinate at offset {at} is not a number a model holds"),
+            })
+        };
         let mut coords = [0f64; 6];
         for (i, slot) in coords.iter_mut().enumerate() {
-            let p = offset + 0x12 + i * 8;
-            *slot = f64::from_le_bytes([
-                buf[p],
-                buf[p + 1],
-                buf[p + 2],
-                buf[p + 3],
-                buf[p + 4],
-                buf[p + 5],
-                buf[p + 6],
-                buf[p + 7],
-            ]);
+            *slot = coord(offset + 0x12 + i * 8)?;
         }
         let mut coords_dup = [0f64; 6];
         for (i, slot) in coords_dup.iter_mut().enumerate() {
-            let p = offset + 0x42 + i * 8;
-            *slot = f64::from_le_bytes([
-                buf[p],
-                buf[p + 1],
-                buf[p + 2],
-                buf[p + 3],
-                buf[p + 4],
-                buf[p + 5],
-                buf[p + 6],
-                buf[p + 7],
-            ]);
+            *slot = coord(offset + 0x42 + i * 8)?;
         }
         let trailer = buf[offset + 0x72];
 
@@ -485,40 +474,16 @@ impl ArcWallRecord {
             return None;
         }
 
-        let element_id_raw = u32::from_le_bytes([
-            buf[offset + TRAILER_ELEMENT_ID_OFFSET],
-            buf[offset + TRAILER_ELEMENT_ID_OFFSET + 1],
-            buf[offset + TRAILER_ELEMENT_ID_OFFSET + 2],
-            buf[offset + TRAILER_ELEMENT_ID_OFFSET + 3],
-        ]);
-        let element_id_dup = u32::from_le_bytes([
-            buf[offset + TRAILER_ELEMENT_ID_DUP_OFFSET],
-            buf[offset + TRAILER_ELEMENT_ID_DUP_OFFSET + 1],
-            buf[offset + TRAILER_ELEMENT_ID_DUP_OFFSET + 2],
-            buf[offset + TRAILER_ELEMENT_ID_DUP_OFFSET + 3],
-        ]);
+        let element_id_raw = le_bytes::u32_at(buf, offset + TRAILER_ELEMENT_ID_OFFSET)?;
+        let element_id_dup = le_bytes::u32_at(buf, offset + TRAILER_ELEMENT_ID_DUP_OFFSET)?;
         let element_id =
             (element_id_raw == element_id_dup && element_id_raw != 0 && element_id_raw != u32::MAX)
                 .then_some(element_id_raw);
 
-        let type_id_raw = u32::from_le_bytes([
-            buf[offset + TRAILER_TYPE_ID_OFFSET],
-            buf[offset + TRAILER_TYPE_ID_OFFSET + 1],
-            buf[offset + TRAILER_TYPE_ID_OFFSET + 2],
-            buf[offset + TRAILER_TYPE_ID_OFFSET + 3],
-        ]);
+        let type_id_raw = le_bytes::u32_at(buf, offset + TRAILER_TYPE_ID_OFFSET)?;
         let type_id = (type_id_raw != 0 && type_id_raw != u32::MAX).then_some(type_id_raw);
 
-        let base_elevation = f64::from_le_bytes([
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 1],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 2],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 3],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 4],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 5],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 6],
-            buf[offset + TRAILER_BASE_ELEVATION_OFFSET + 7],
-        ]);
+        let base_elevation = le_bytes::f64_at(buf, offset + TRAILER_BASE_ELEVATION_OFFSET)?;
         let base_elevation_feet = base_elevation.is_finite().then_some(base_elevation);
 
         Some(ArcWallTrailer {

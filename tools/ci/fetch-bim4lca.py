@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Fetch the BIM4LCA models CI reads, by byte range from VTT's ARCH.zip (#766).
 
-Usage: fetch-bim4lca.py <pins.tsv> <target_dir>
+Usage: fetch-bim4lca.py <pins.tsv> <target_dir> [<file name>...]
        fetch-bim4lca.py --pin <pins.tsv> <entry>...
 
-The pins (research/bim4lca-models.tsv) give the archive's URL and byte count
-and, per entry, its path in the archive and the sha256 and byte count of the
-file it holds. Only those entries are read: the archive's central directory
+The pins (research/bim4lca-models.tsv) give the archive's URL and byte count,
+any mirrors serving the same archive, and, per entry, its path in the archive
+and the sha256 and byte count of the file it holds. Mirrors are tried first,
+then the archive's own URL; a host that cannot be reached passes to the next,
+and every byte is still checked against the pins. Only those entries are read: the archive's central directory
 gives each one's offset, and range requests fetch it, so a run downloads the
 models and not the 1.58 GB archive. Each file lands in target_dir under its
 own name and is checked against its pins; one already there with the right
-hash is kept. `--pin` prints the pin rows of the named entries instead.
+hash is kept. With file names after the target, only those pinned files are
+read (a name no pin has is as stale as a changed hash: exit 1), so a job that
+measures one model does not fetch the others. `--pin` prints the pin rows of
+the named entries instead.
 
 Files already in target_dir with their pinned hash are checked first and the
 host is asked only for the others, so a run whose cache holds every file never
@@ -44,19 +49,25 @@ class Unreachable(Exception):
     pass
 
 
-def read_pins(path: Path) -> tuple[str, int, list[tuple[str, str, int]]]:
-    archive, entries = None, []
+def read_pins(path: Path) -> tuple[list[str], int, list[tuple[str, str, int]]]:
+    """The URLs to try in order (mirrors, then the archive's), its byte
+    count, and the entries."""
+    archive, mirrors, entries = None, [], []
     for line in path.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         kind, name, sha, size = line.split("\t")
         if kind == "archive":
             archive = (name, int(size))
+        elif kind == "mirror":
+            mirrors.append((name, int(size)))
         elif kind == "entry":
             entries.append((name, sha, int(size)))
     if archive is None:
         raise SystemExit(f"error: {path} names no archive")
-    return archive[0], archive[1], entries
+    if any(size != archive[1] for _, size in mirrors):
+        raise SystemExit(f"error: a mirror in {path} pins another byte count than the archive")
+    return [url for url, _ in mirrors] + [archive[0]], archive[1], entries
 
 
 def fetch(url: str, start: int, end: int, total: int) -> bytes:
@@ -128,10 +139,26 @@ def central_directory(url: str, total: int) -> dict[str, tuple[int, int, int, in
     return entries
 
 
+def reachable(urls: list[str], total: int) -> tuple[str, dict[str, tuple[int, int, int, int]]]:
+    """The first of urls that answers, with the archive's central directory."""
+    last = None
+    for url in urls:
+        try:
+            return url, central_directory(url, total)
+        except Unreachable as error:
+            print(f"  [unreachable] {error}", flush=True)
+            last = error
+    raise last
+
+
 def extract(url: str, total: int, entry: tuple[int, int, int, int], out: Path) -> tuple[str, int]:
     method, csize, usize, lho = entry
     if method not in (0, 8):
         raise Stale(f"compression method {method} is neither stored nor deflate")
+    # The sizes come from the downloaded directory, so they bound the read only once checked: a stored member is
+    # its own size, and deflate never grows data by more than 5 bytes per 16 KiB block plus a few (#1882).
+    if csize > usize + 5 * (usize // 16384 + 1) + 64:
+        raise Stale(f"{out.name}: {csize} compressed bytes for {usize} inflated")
     nlen, elen = struct.unpack("<HH", fetch(url, lho + 26, lho + 29, total))
     start = lho + 30 + nlen + elen
     data = fetch(url, start, start + csize - 1, total) if csize else b""
@@ -139,10 +166,21 @@ def extract(url: str, total: int, entry: tuple[int, int, int, int], out: Path) -
     inflate = zlib.decompressobj(-15) if method == 8 else None
     with open(out, "wb") as f:
         for i in range(0, len(data), 1 << 22):
-            chunk = data[i : i + (1 << 22)]
-            chunk = inflate.decompress(chunk) if inflate else chunk
-            digest.update(chunk)
-            written += f.write(chunk)
+            pending = data[i : i + (1 << 22)]
+            while pending:
+                if inflate:
+                    # Never inflate more than one byte past the listed size: deflate can reach 1000:1, so an
+                    # unbounded call could expand a 4 MiB chunk far past it before the check below ran.
+                    chunk = inflate.decompress(pending, usize - written + 1)
+                    pending = inflate.unconsumed_tail
+                else:
+                    chunk, pending = pending, b""
+                digest.update(chunk)
+                written += f.write(chunk)
+                if written > usize:
+                    raise Stale(f"{out.name} inflates past the {usize} bytes the archive says")
+                if inflate and not chunk and pending:
+                    break
         if inflate:
             rest = inflate.flush()
             digest.update(rest)
@@ -163,10 +201,10 @@ def sha256(path: Path) -> str:
 def main(argv: list[str]) -> int:
     pin_mode = argv[:1] == ["--pin"]
     pins = Path(argv[1] if pin_mode else argv[0])
-    url, total, pinned = read_pins(pins)
+    urls, total, pinned = read_pins(pins)
     try:
         if pin_mode:
-            directory = central_directory(url, total)
+            url, directory = reachable(urls, total)
             for name in argv[2:]:
                 if name not in directory:
                     raise Stale(f"{name} is not in the archive")
@@ -179,6 +217,12 @@ def main(argv: list[str]) -> int:
         # restore leaves the run independent of the archive's server.
         target = Path(argv[1])
         target.mkdir(parents=True, exist_ok=True)
+        wanted = set(argv[2:])
+        if wanted:
+            unpinned = wanted - {Path(name).name for name, _, _ in pinned}
+            if unpinned:
+                raise Stale(f"{', '.join(sorted(unpinned))} is not a file the pins name")
+            pinned = [row for row in pinned if Path(row[0]).name in wanted]
         missing = []
         for name, sha, size in pinned:
             out = target / Path(name).name
@@ -188,10 +232,12 @@ def main(argv: list[str]) -> int:
                 missing.append((name, sha, size, out))
         if not missing:
             return 0
-        directory = central_directory(url, total)
+        url, directory = reachable(urls, total)
         for name, sha, size, out in missing:
             if name not in directory:
                 raise Stale(f"{name} is not in the archive")
+            if directory[name][2] != size:
+                raise Stale(f"{out.name}: the archive says {directory[name][2]} bytes, pinned {size}")
             print(f"  [fetch]     {out.name}", flush=True)
             got_sha, got_size = extract(url, total, directory[name], out)
             if (got_sha, got_size) != (sha, size):

@@ -33,6 +33,7 @@
 //! even when the wire layout has a variation we haven't yet documented.
 
 use crate::Result;
+use crate::le_bytes;
 use serde::{Deserialize, Serialize};
 
 /// How many decompressed `Formats/Latest` bytes [`parse_schema`] scanned
@@ -44,7 +45,7 @@ use serde::{Deserialize, Serialize};
 /// garbage classes. Inflated through [`crate::compression::inflate_stream_at`],
 /// which strips the pages, the whole stream is schema: 4,126 classes on
 /// Revit 2024 where the first 64 KB held 395
-/// (`examples/probe_schema_page_strip.rs`). Kept for
+/// (`probes/examples/probe_schema_page_strip.rs`). Kept for
 /// [`parse_schema_with_scan_limit`] callers that want the old window.
 pub const SCHEMA_SCAN_LIMIT: usize = 64 * 1024;
 
@@ -161,12 +162,15 @@ impl SchemaTable {
     ///
     /// # Motivation
     ///
-    /// Of the 405 classes in a 2023 schema, only 80 carry tags. The
-    /// other 325 are abstract parents, mixins, or type-only
-    /// declarations. `Wall`, `Floor`, `Door`, `Window`, `Level`,
-    /// `Grid`, `FamilyInstance`, `Room` are all tagless; their tagged
-    /// concrete instances appear under subtype names like `ArcWall`
-    /// (`0x0191`) or `WallCGDriver` (`0x0197`). Hypothesis H7 from
+    /// Most schema classes carry no tag: abstract parents, mixins and
+    /// type-only declarations. RE-18 ran this walk on four corpus files
+    /// and no untagged class resolved to a tagged ancestor. It also found
+    /// `Wall`, `Floor`, `Door`, `Window`, `Level`, `Grid`,
+    /// `FamilyInstance` and `Room` missing from the schema, but that was
+    /// the old 64 KB `Formats/Latest` scan: the whole schema carries
+    /// `Level` (#410). Tagged concrete classes such as `ArcWall` and
+    /// `WallCGDriver` are subtypes, not ancestors, so a walk up from a
+    /// tagless parent does not reach them. Hypothesis H7 from
     /// `reports/element-framing/RE-09-synthesis.md` (confidence 0.7)
     /// says tagless classes use their parent's tag on the wire — this
     /// function is the helper for validating that hypothesis against
@@ -180,8 +184,8 @@ impl SchemaTable {
     /// # let raw = rf.read_stream(streams::FORMATS_LATEST).unwrap();
     /// # let decomp = compression::inflate_at(&raw, 0).unwrap();
     /// # let schema = formats::parse_schema(&decomp).unwrap();
-    /// // `Wall` is tagless in every observed release; its nearest
-    /// // tagged ancestor is a concrete subtype like `ArcWall`.
+    /// // `None` where no class above `Wall` carries a tag (RE-18); the
+    /// // tagged walls are subtypes such as `ArcWall`, which this does not reach.
     /// let (anc, tag) = schema.tagged_ancestor("Wall").unwrap_or(("<none>", 0));
     /// ```
     pub fn tagged_ancestor(&self, class_name: &str) -> Option<(&str, u16)> {
@@ -197,26 +201,6 @@ impl SchemaTable {
             }
             current = entry.parent.as_deref()?;
         }
-    }
-
-    /// Build a full `name → (ancestor, tag)` resolution map for every
-    /// class in the schema (RE-18). Useful for partition-chunk tag
-    /// scanning where you want a single pass over all classes to know
-    /// "given a chunk tagged 0x0191, what's the most specific class
-    /// name I should call it?" without re-walking the parent chain
-    /// per-record.
-    ///
-    /// Entries where no ancestor carries a tag are omitted — callers
-    /// who need the untagged set should filter `self.classes` by
-    /// checking `tagged_ancestor().is_none()`.
-    pub fn tagged_ancestor_map(&self) -> std::collections::BTreeMap<String, (String, u16)> {
-        let mut out = std::collections::BTreeMap::new();
-        for c in &self.classes {
-            if let Some((anc, tag)) = self.tagged_ancestor(&c.name) {
-                out.insert(c.name.clone(), (anc.to_string(), tag));
-            }
-        }
-        out
     }
 }
 
@@ -282,7 +266,8 @@ pub struct FieldEntry {
 /// | Byte | Semantic | Wire size |
 /// |---|---|---|
 /// | `0x01` | `bool` | 1 (padded) |
-/// | `0x02` | `u16` / `i16` | 2 |
+/// | `0x02` | `char` (one byte; `u8` in the native decoder) | 1 |
+/// | `0x03` | `short` (`i16`) | 2 |
 /// | `0x04` | `u32` / `i32` (legacy) | 4 |
 /// | `0x05` | `u32` / `i32` | 4 |
 /// | `0x06` | `f32` | 4 |
@@ -296,7 +281,8 @@ pub struct FieldEntry {
 pub enum FieldType {
     /// A fixed-size numeric or boolean primitive. `size` is the wire
     /// size in bytes; `kind` is the type category byte (0x01, 0x02,
-    /// 0x04, 0x05, 0x06, 0x07, 0x0b).
+    /// 0x03, 0x04, 0x05, 0x06, 0x07, 0x0b). Kinds 0x02 and 0x03 are the C++
+    /// `char` and `short`, 1 and 2 bytes (RE-325).
     Primitive { kind: u8, size: u8 },
     /// UTF-16LE string, length-prefixed. `0x08` family. Two equivalent
     /// wire encodings exist: `0x08 0x00 0x60 0x00` (sub=0x6000) and
@@ -304,22 +290,20 @@ pub enum FieldType {
     String,
     /// 16-byte GUID / UUID. `0x09` family.
     Guid,
-    /// `0x0e 0x00 0x00 0x00 0x14 0x00 0x00 0x00` — the canonical ElementId,
-    /// referencing the root `ElementId` class (tag 0x0014). This is the
-    /// common case; see `ElementIdRef` for references that carry a
-    /// specific referenced-class tag.
+    /// `0x0e 0x00 0x00 0x00 0x14 0x00`: a by-value reference to the root
+    /// `ElementId` class (tag 0x0014). See `ElementIdRef` for references to
+    /// any other class.
     ElementId,
-    /// `0x0e 0x00 0x00 0x00 <tag:u16> <sub:u16>` where `<tag>` is the
-    /// referenced class's 15-bit tag (high bit stripped). Revit encodes
-    /// "pointer to element of known class" by embedding the target's
-    /// tag here. The `sub` u16 refines the reference kind (0x0000
-    /// bare-ref, 0x0009/0x0014/0x0080 observed modifiers).
+    /// `0x0e 0x00 0x00 0x00 <reference:u16>`: a by-value reference to the
+    /// class whose tag is the reference's low 15 bits. The type is these six
+    /// bytes (the schema grammar, [`schema_classes`]); where bit 15 is set,
+    /// the referenced class is defined inline right after them, behind a
+    /// zero `u16`. Whatever follows (the next field's name length, that
+    /// pad, or the class's GUID-list count) is not part of the field
+    /// (#1101).
     ElementIdRef {
-        /// The tag of the referenced class, as it appears in the schema.
+        /// The tag of the referenced class, bit 15 cleared.
         referenced_tag: u16,
-        /// Secondary discriminator (meaning unknown; empirically varies
-        /// per-field and per-version).
-        sub: u16,
     },
     /// `0x0e 0xNN 0x00 0x00` where NN ∈ {0x01, 0x02, 0x03} — a pointer
     /// or singular reference to another class instance. The low byte
@@ -328,8 +312,9 @@ pub enum FieldType {
     /// `{kind} 0x10 0x00 0x00 ...` — a vector/array. Body (not fully
     /// decoded) contains an element-count hint and, for reference
     /// vectors, a reference to the element class's tag. Handled bases:
-    /// `0x01` bool, `0x02` u16, `0x04` u32-legacy, `0x05` u32, `0x06`
-    /// f32, `0x07` f64, `0x0b` u64, `0x0d` point/transform, `0x0e` ref.
+    /// `0x01` bool, `0x02` char (one byte), `0x04` u32-legacy, `0x05` u32,
+    /// `0x06` f32, `0x07` f64, `0x0b` u64, `0x0d` point/transform, `0x0e`
+    /// ref. A `0x02` vector is a byte blob (RE-325).
     Vector {
         /// The outer type byte — e.g. `0x07` (`vector<double>`), `0x0e`
         /// (`vector<reference>`), `0x0d` (`vector<point>`).
@@ -353,14 +338,41 @@ pub enum FieldType {
     /// Anything we haven't classified yet. Preserves the raw bytes so
     /// downstream tools can reanalyse.
     Unknown { bytes: Vec<u8> },
-    /// `{kind} {sub} {flags} 0x00 ...` with `flags` 0x02, 0x12 or 0x22:
-    /// any other encoding with byte 2 set (RE-264). Revit 2027's schema
-    /// gives it to 325 fields that no 2016 to 2026 schema lists, and to no
-    /// other; with byte 2 cleared each decodes as `base`. Their names are
-    /// runtime state (`DBView::m_horzDirTemp`, `ImageSymbol::m_flags_unsaved`,
-    /// edit-mode managers). Whether instance data holds a value for them is
-    /// not measured, so readers treat them as [`FieldType::Unknown`].
+    /// `{kind} {sub} {flags} 0x00 ...`: any other encoding with byte 2 set to
+    /// 0x02, 0x12, 0x22 (RE-264) or 0x04 (RE-323); with byte 2 cleared it
+    /// decodes as `base`.
+    ///
+    /// Bit 1 (0x02, also set in 0x12 and 0x22): Revit 2027's schema gives it
+    /// to 339 fields, and the 2016 to 2026 family schemas to none. Their
+    /// names are runtime state (`DBView::m_horzDirTemp`,
+    /// `ImageSymbol::m_flags_unsaved`, edit-mode managers). Instance data
+    /// holds no bytes for them: the native graph decoder skips every such
+    /// field and still consumes each record body exactly, on every instance
+    /// of 110 of them in Autodesk's five 2027 sample projects (RE-323). The
+    /// walker has not measured them in its own record shapes, so it reads
+    /// them as [`FieldType::Unknown`].
+    ///
+    /// Byte 2 = 0x04: `VarExpr::m_refCt` in every release (`04 00 04 00`).
+    /// Its instances are a `base` value, an `i32` (RE-323).
     Flagged { flags: u8, base: Box<FieldType> },
+    /// `0x0e {modifier} 0x00 0x00 <count:u32>` with `modifier` 0x13: a
+    /// fixed array of `count` external pointers (`GEdge::m_pFace`,
+    /// `m_next`, `m_prev`, each with count 2). The count is in the schema;
+    /// each instance is `count` `u32` pointer tokens, with no class tag
+    /// (RE-323).
+    PointerArray { modifier: u8, count: u32 },
+    /// `0x0e {modifier} 0x00 0x00`, `modifier` 0x53 or 0x54: a `u32`-counted
+    /// container of pointers, with no class reference after the header.
+    /// 0x53 holds external pointers, a `u32` token each; 0x54 holds owning
+    /// pointers, a `u32` token and, where the token is not 0, the `u16` tag
+    /// of the object's own class (RE-323). The layouts were measured on
+    /// `VarSketchConstrObj::m_constrElems` (0x53) and
+    /// `VarSketchObj::m_params` (0x54), the only fields of either with
+    /// instances in the corpus; the other fields with these headers
+    /// (`LFormatDefaults::m_unit` and two siblings, `VarFunction::m_args`,
+    /// `VarSketchDimObj::m_refPts`) have none, and are classified by their
+    /// header alone.
+    PointerContainer { modifier: u8 },
 }
 
 impl FieldType {
@@ -370,7 +382,7 @@ impl FieldType {
         if bytes.is_empty() {
             return FieldType::Unknown { bytes: Vec::new() };
         }
-        if bytes.len() >= 4 && matches!(bytes[2], 0x02 | 0x12 | 0x22) && bytes[3] == 0x00 {
+        if bytes.len() >= 4 && matches!(bytes[2], 0x02 | 0x04 | 0x12 | 0x22) && bytes[3] == 0x00 {
             let mut unflagged = bytes.to_vec();
             unflagged[2] = 0x00;
             let base = FieldType::decode(&unflagged);
@@ -401,10 +413,10 @@ impl FieldType {
         fn scalar_size(kind: u8) -> Option<u8> {
             match kind {
                 0x01 => Some(1), // bool
-                0x02 => Some(2), // u16
-                0x03 => Some(4), // deprecated i32-alias (seen in 2016–2018 only,
-                // fields `UserID.m_id` and `ElementRegenerationInfo.m_nAtomType`;
-                // superseded by `0x05` from 2019 onward)
+                0x02 => Some(1), // char (RE-325): the `char` of `std::pair< char, K >`
+                // and the element of the byte blobs (`ByteData::m_data`, `*ImagePng`)
+                0x03 => Some(2), // short (RE-325): the `short` of `std::pair< short, K >`,
+                // `UserID::m_id`, `Viewer::m_viewerFlags`; in every release 2014 to 2027
                 0x04 => Some(4), // legacy u32
                 0x05 => Some(4), // u32
                 0x06 => Some(4), // f32
@@ -443,7 +455,7 @@ impl FieldType {
             // Historical note: this arm previously delegated to
             // `extract_container(k, &body_after_header)`, which
             // greedily captured the next ~28 bytes of the schema
-            // record as "body". The L5B-09.1/.2 probes found those
+            // record as "body". Probes found those
             // bytes were actually the next field's header spilling
             // into this one's payload. Empty-body is the correct
             // wire semantics for scalar-base containers.
@@ -461,20 +473,13 @@ impl FieldType {
             // recon report, truncated 2-byte headers (`0e 50`, `0e 10`)
             // are accepted as Container / Vector with empty bodies.
             0x0e => match sub {
-                0x0000 if bytes.len() >= 8 => {
-                    let ref_tag = u16::from_le_bytes([bytes[4], bytes[5]]);
-                    let sub2 = u16::from_le_bytes([bytes[6], bytes[7]]);
-                    if ref_tag == 0x0014 && sub2 == 0x0000 {
-                        FieldType::ElementId
-                    } else {
-                        FieldType::ElementIdRef {
-                            referenced_tag: ref_tag,
-                            sub: sub2,
-                        }
+                // A by-value class reference: a u16 after the kind word,
+                // bit 15 set where the class is defined inline (#1101).
+                0x0000 if bytes.len() >= 6 => {
+                    match u16::from_le_bytes([bytes[4], bytes[5]]) & 0x7fff {
+                        0x0014 => FieldType::ElementId,
+                        referenced_tag => FieldType::ElementIdRef { referenced_tag },
                     }
-                }
-                0x0000 if bytes.len() >= 6 && bytes[4] == 0x14 && bytes[5] == 0x00 => {
-                    FieldType::ElementId
                 }
                 0x0001..=0x0003 if bytes.len() >= 4 => FieldType::Pointer { kind: bytes[1] },
                 0x0010 | 0x0011 => FieldType::Vector {
@@ -482,6 +487,13 @@ impl FieldType {
                     body: body_after_header.clone(),
                 },
                 0x0050 | 0x0051 => extract_container(0x0e, &body_after_header),
+                // A fixed array of external pointers: the u32 count follows
+                // the header (RE-323).
+                0x0013 if bytes.len() >= 8 => FieldType::PointerArray {
+                    modifier: bytes[1],
+                    count: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                },
+                0x0053 | 0x0054 => FieldType::PointerContainer { modifier: bytes[1] },
                 _ => FieldType::Unknown {
                     bytes: bytes.to_vec(),
                 },
@@ -493,9 +505,9 @@ impl FieldType {
     }
 
     /// Encode a `FieldType` back to its wire type-encoding
-    /// block — the inverse of [`FieldType::decode`]. Used by the
-    /// write path (`write_with_patches` field-level edits and the
-    /// forthcoming `ADocument` writer) to serialise schema records.
+    /// block — the inverse of [`FieldType::decode`]. No writer uses it:
+    /// `writer.rs` copies `Formats/Latest` byte for byte, and the schema
+    /// probes compare it with the bytes they read.
     ///
     /// Canonical-form guarantees:
     ///
@@ -505,6 +517,10 @@ impl FieldType {
     ///   alias collapses to 0x0010 on round-trip).
     /// - `Container`-with-base-`0x0e` emits `sub = 0x0050` (0x0051
     ///   alias similarly collapses).
+    /// - `ElementId` and `ElementIdRef` emit the six bytes of a class
+    ///   reference with bit 15 clear: an inline definition of the
+    ///   referenced class, which the source may carry after them, is not
+    ///   reproduced (#1101).
     /// - `Unknown` variants emit their captured bytes unchanged.
     ///
     /// Round-trip: `FieldType::decode(&x.encode()) == x` for every
@@ -517,25 +533,10 @@ impl FieldType {
             FieldType::Primitive { kind, .. } => vec![*kind, 0x00, 0x00, 0x00],
             FieldType::String => vec![0x08, 0x00, 0x60, 0x00],
             FieldType::Guid => vec![0x09, 0x00, 0x00, 0x00],
-            FieldType::ElementId => {
-                vec![0x0e, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00]
-            }
-            FieldType::ElementIdRef {
-                referenced_tag,
-                sub,
-            } => {
-                let tag_bytes = referenced_tag.to_le_bytes();
-                let sub_bytes = sub.to_le_bytes();
-                vec![
-                    0x0e,
-                    0x00,
-                    0x00,
-                    0x00,
-                    tag_bytes[0],
-                    tag_bytes[1],
-                    sub_bytes[0],
-                    sub_bytes[1],
-                ]
+            FieldType::ElementId => vec![0x0e, 0x00, 0x00, 0x00, 0x14, 0x00],
+            FieldType::ElementIdRef { referenced_tag } => {
+                let tag_bytes = (referenced_tag & 0x7fff).to_le_bytes();
+                vec![0x0e, 0x00, 0x00, 0x00, tag_bytes[0], tag_bytes[1]]
             }
             FieldType::Pointer { kind } => vec![0x0e, *kind, 0x00, 0x00],
             FieldType::Vector { kind, body } => {
@@ -552,6 +553,12 @@ impl FieldType {
                 out
             }
             FieldType::Unknown { bytes } => bytes.clone(),
+            FieldType::PointerArray { modifier, count } => {
+                let mut out = vec![0x0e, *modifier, 0x00, 0x00];
+                out.extend_from_slice(&count.to_le_bytes());
+                out
+            }
+            FieldType::PointerContainer { modifier } => vec![0x0e, *modifier, 0x00, 0x00],
             FieldType::Flagged { flags, base } => {
                 // A flagged string keeps the `08 60` form: in the common
                 // `08 00 60 00` byte 2 is the string's own.
@@ -919,8 +926,12 @@ fn scan_fields_until_next_class_bounded(
                 // immediately after the field name. We cap at 32 bytes
                 // because field_type's Unknown variant preserves the raw
                 // input, and we don't want to accidentally swallow the
-                // next field's header.
-                let enc_end = (post_name + 32).min(hard_stop);
+                // next field's header. The window runs to the end of the
+                // stream, not the end of this class's scan window: a field
+                // within 6 bytes of `hard_stop` was read as two bytes
+                // (`ZoningAppInfo::first` on Revit 2026, `0e 00` for a
+                // class reference) and left `Unknown` (RE-323).
+                let enc_end = (post_name + 32).min(data.len());
                 let field_type = if enc_end > post_name {
                     Some(FieldType::decode(&data[post_name..enc_end]))
                 } else {
@@ -1013,9 +1024,30 @@ impl SchemaClasses {
 /// The tag is not stored: it is the definition ordinal. Every inline
 /// reference repeats its tag in its low 15 bits, which the reader checks, so
 /// a misread stops the parse instead of shifting every later tag.
+///
+/// Schemas written before Revit 2014 have no GUID list: a class ends at its
+/// last field, with no `u32` count (`A3PartyObject` is its name, base,
+/// version and field count, then the next separator, on Revit 2008 to 2013
+/// files). The stream says nothing of which form it takes, so it is read
+/// with GUID lists first and, when that stops early, without them; the
+/// reading that gets further is kept.
 pub fn schema_classes(data: &[u8]) -> SchemaClasses {
+    let with_guids = schema_classes_in(data, true);
+    if with_guids.stopped.is_none() {
+        return with_guids;
+    }
+    let without = schema_classes_in(data, false);
+    if without.parsed_bytes > with_guids.parsed_bytes {
+        without
+    } else {
+        with_guids
+    }
+}
+
+fn schema_classes_in(data: &[u8], guid_lists: bool) -> SchemaClasses {
     let mut reader = GrammarReader {
         data,
+        guid_lists,
         next_tag: FIRST_SCHEMA_TAG,
         classes: Vec::new(),
     };
@@ -1056,19 +1088,19 @@ const MAX_SCHEMA_NESTING: usize = 64;
 
 struct GrammarReader<'a> {
     data: &'a [u8],
+    /// Whether each class ends with a `u32`-counted GUID list (2014 on).
+    guid_lists: bool,
     next_tag: u16,
     classes: Vec<SchemaClass>,
 }
 
 impl GrammarReader<'_> {
     fn u16(&self, at: usize) -> Option<u16> {
-        let bytes = self.data.get(at..at.checked_add(2)?)?;
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+        le_bytes::u16_at(self.data, at)
     }
 
     fn u32(&self, at: usize) -> Option<u32> {
-        let bytes = self.data.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        le_bytes::u32_at(self.data, at)
     }
 
     fn need<T>(value: Option<T>, what: &str, at: usize) -> std::result::Result<T, String> {
@@ -1191,13 +1223,15 @@ impl GrammarReader<'_> {
             let (_, next) = self.field_type(next, depth)?;
             p = next;
         }
-        let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
-        p += 4;
-        p = guids
-            .checked_mul(16)
-            .and_then(|len| p.checked_add(len))
-            .filter(|end| *end <= self.data.len() && guids <= 60_000)
-            .ok_or_else(|| format!("GUID count {guids} at {:#x}", p - 4))?;
+        if self.guid_lists {
+            let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
+            p += 4;
+            p = guids
+                .checked_mul(16)
+                .and_then(|len| p.checked_add(len))
+                .filter(|end| *end <= self.data.len() && guids <= 60_000)
+                .ok_or_else(|| format!("GUID count {guids} at {:#x}", p - 4))?;
+        }
         self.classes.push(SchemaClass {
             tag,
             name,

@@ -1,27 +1,27 @@
 [package]
 name = "rvt"
-version = "0.10.0"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.87"
 license = "Apache-2.0"
-description = "Apache-2.0 clean-room reader for Autodesk Revit files (.rvt, .rfa, .rte, .rft) without Revit: metadata, previews and the embedded schema of 2016-2026 files, and typed elements with measured geometry from Revit 2023 to 2025 projects (2015 to 2022, 2026 and 2027 experimental), exported as IFC4, glTF and plan SVG."
+description = "Apache-2.0 clean-room reader for Autodesk Revit files (.rvt, .rfa, .rte, .rft) without Revit: metadata, previews and the embedded schema of 2016-2027 files, and typed elements with measured geometry from Revit 2023 to 2025 projects (2015 to 2022, 2026 and 2027 experimental), exported as IFC4, glTF and plan SVG."
 authors = ["Griffin Long <151978260+DrunkOnJava@users.noreply.github.com>"]
 repository = "https://github.com/DrunkOnJava/rvt-rs"
-homepage = "https://github.com/DrunkOnJava/rvt-rs"
 documentation = "https://docs.rs/rvt"
 readme = "README.md"
 keywords = ["revit", "bim", "autodesk", "ifc", "rfa"]
 categories = ["parser-implementations", "compression", "command-line-utilities"]
-exclude = [
-    ".github/*",
-    ".gitignore",
-    "tools/bench.sh",
-    "docs/outreach/*",
-    "docs/announcement-draft.md",
-    "docs/demo/*",
-    # docs/data/*.csv must ship: src/class_tag_map.rs `include_str!`s
-    # docs/data/tag-drift-2016-2026.csv, and excluding it made the packaged
-    # crate fail `cargo publish --dry-run` verification.
+# What the published crate needs: the source, the file it embeds with
+# include_str! (docs/support-matrix.json in src/capability.rs), the README
+# crates.io shows, and the licence files. Examples, tests, benches, reports
+# and tooling stay in the repository, and cargo drops the targets whose files
+# are left out. CI's `crate package` step builds the packaged crate.
+include = [
+    "/src/**/*.rs",
+    "/docs/support-matrix.json",
+    "/README.md",
+    "/LICENSE",
+    "/NOTICE",
 ]
 # Every tests/*.rs file is a module of tests/integration/main.rs, one test
 # binary rather than one per file (C6).
@@ -36,7 +36,9 @@ autotests = false
 # unconditionally — no feature-gated escape hatch. The wheel on
 # PyPI still ships as a single `rvt` distribution; it's built via
 # `maturin build --manifest-path rvt-py/Cargo.toml`.
-members = [".", "rvt-py", "rvt-wasm", "tools/stream_evidence"]
+# `rvt-mcp` is the MCP server `rvt-rs-mcp`, a crate of its own (rmcp and tokio
+# stay out of `rvt`) with its own `rust-version`.
+members = [".", "probes", "rvt-mcp", "rvt-py", "rvt-wasm", "tools/stream_evidence"]
 
 # Lints beyond rustc's and clippy's defaults that the workspace keeps, so an
 # editor shows what CI enforces: CI denies every warning (`-D warnings`).
@@ -69,11 +71,11 @@ unstable-research = []
 [dependencies]
 # Microsoft Compound File Binary (OLE) container — reads the outer
 # wrapper Revit uses for every on-disk file.
-cfb = "0.15"
+cfb = "0.16"
 # DEFLATE / raw inflate — for the truncated-gzip streams Revit ships.
 flate2 = "1.0"
-# UTF-16LE decoder — robust enough to recover from Revit's malformed
-# surrogate pairs (encoding_rs doesn't panic where stdlib does).
+# UTF-16LE decoder — replaces Revit's malformed surrogate pairs with U+FFFD,
+# where std's String::from_utf16 rejects the whole string.
 encoding_rs = "0.8"
 # Vectorised substring search. The partition element-record sweep scans
 # every inflated `Partitions/*` byte once per BuiltInCategory — ~1 GiB
@@ -97,7 +99,7 @@ earcut = "0.4.5"
 quick-xml = { version = "0.42", features = ["serialize"] }
 # Serialisation for JSON output + test fixtures.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # Witness mode (docs/verification-protocol.md): `rvt-ifc --observation`
 # records the SHA-256 of the input it observed so a replay can prove the
 # same bytes were read. Also used by tests/corpus_health for sidecars.
@@ -136,8 +138,6 @@ rvt = { path = ".", features = ["unstable-research"] }
 # `html_reports` renders per-run HTML + SVG so CI artefacts are
 # browsable. Version 0.7 builds on the MSRV.
 criterion ={ version = "0.8", features = ["html_reports"] }
-# Property-based never-panic / round-trip suites in tests/proptest_parsers.rs.
-proptest = "1"
 # Tier-one corpus health: hex-encode license-sidecar SHA256 checks of
 # committed synthetic fixtures under corpus/tier1/ (`sha2` itself is a
 # regular dependency — `rvt-ifc --observation` hashes its input).
@@ -216,6 +216,13 @@ path = "src/bin/rvt_elements.rs"
 [[bin]]
 name = "rvt-capabilities"
 path = "src/bin/rvt_capabilities.rs"
+
+# Reads rvt::research::views, so it builds only with unstable-research and
+# stays out of the release archives and RELEASE.md's stable CLIs (#1117).
+[[bin]]
+name = "rvt-views"
+path = "src/bin/rvt_views.rs"
+required-features = ["unstable-research"]
 
 [[bin]]
 name = "rvt-schedule"

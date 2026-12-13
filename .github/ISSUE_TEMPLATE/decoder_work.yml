@@ -1,7 +1,7 @@
 name: Decoder work
 description: Propose or claim work on a Revit class, partition record, or geometry decoder.
 title: "Decoder: "
-labels: ["re-finding", "area:reader", "type:research", "needs-triage"]
+labels: ["area:reader", "type:research", "needs-triage"]
 body:
   - type: markdown
     attributes:
@@ -33,6 +33,7 @@ body:
     attributes:
       label: Revit release observed
       options:
+        - "2027"
         - "2026"
         - "2025"
         - "2024"
@@ -44,6 +45,7 @@ body:
         - "2018"
         - "2017"
         - "2016"
+        - "2015"
         - "Multiple"
         - "Unknown"
     validations:

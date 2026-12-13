@@ -2,7 +2,7 @@
 """Score `rvt-elements`' saved parameters against Revit's export (RE-207).
 
 `rvt-elements MODEL.rvt` lists, per element, the parameters its native record
-and its type's hold (`src/native_element_parameters.rs`), each named by its
+and its type's hold (`src/research/native_element_parameters.rs`), each named by its
 definition's caption. Revit's exporter writes a property `<set>.<property>`
 from the element's parameter of that name before anything else (RE-194), so
 such a parameter's value is the value Revit writes there. A Revit export made
@@ -35,7 +35,7 @@ Usage:
     rvt-elements MODEL.rvt --no-typed > elements.json
     python3 tools/re/element_parameters_vs_ifc.py elements.json REVIT.ifc [--list]
 
-The first argument may also be `examples/probe_re207_element_parameters`'
+The first argument may also be `probes/examples/probe_re207_element_parameters`'
 output, one element per line, as the Measure workflow records it.
 
 Needs IfcOpenShell (the version tools/ci/requirements-ifc.txt pins).

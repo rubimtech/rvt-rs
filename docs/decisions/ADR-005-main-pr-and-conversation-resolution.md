@@ -1,4 +1,4 @@
-# ADR-005: Require PRs + resolved conversations on `main` (no external approval deadlock)
+# ADR-005: Require PRs + resolved conversations on `main`, and one approval since 2026-11-08
 
 ## Status
 
@@ -8,12 +8,32 @@ applied it, and the live ruleset matches
 [`.github/rulesets/main-protection.json`](../../.github/rulesets/main-protection.json),
 which also limits merges to squash.
 
+Amended 2026-11-08: a pull request needs one approval
+(`required_approving_review_count: 1`). The maintainer account opens most changes
+and GitHub refuses an account's approval of its own pull request, so a GitHub App,
+`rvt-rs-review` (an automated Claude Code reviewer), approves the maintainer's and a
+contributor's, and the maintainer approves only the App's own. The maintainer account
+can approve a contributor's pull request, so the rule alone would not stop what it
+is for: the maintainer's landing script also refuses a pull request with no approval
+by the App on its current head. #1521, a contributor's, merged on the maintainer's
+own approval before its second read had finished, with a figure that read found overstated. The
+item 3 and 4 below and the last bullet under Consequences describe the state before
+this amendment; the ruleset has had no bypass actors since 2026-10-05.
+
 Amended 2026-10-19: a merge waits only on `CI passed`, never on a
 review from Codex or Cursor Bugbot. Codex still reviews pull requests
 automatically; Bugbot does not. Thread resolution stays required: it
 holds a merge on a maintainer's or contributor's review thread, on a
 code-scanning finding and on a Codex finding, which is acted on when it
 arrives (fixed, or answered with evidence) and resolved.
+
+Amended 2026-10-30: Codex's automatic reviews are off. A Claude Code
+review agent run by the maintainer reads each pull request as it
+leaves draft; its blocking findings are fixed or answered before the
+pull request is queued, and a short summary of the review, labelled as
+automated, is posted on the pull request. `@codex review` can still be
+asked for on a pull request. A merge still waits only on `CI passed`
+and resolved threads.
 
 ## Context
 

@@ -35,7 +35,6 @@ Needs IfcOpenShell (the version tools/ci/requirements-ifc.txt pins).
 """
 
 import collections
-import re
 import sys
 
 import ifcopenshell
@@ -44,20 +43,10 @@ import ifcopenshell.util.element
 import ifcopenshell.util.placement
 import ifcopenshell.util.unit
 
+from ifc_common import report_mesh_error
+
 FEET = 0.3048
 VERBOSE = False
-
-
-MESH_ERRORS = set()
-
-
-def report_mesh_error(error):
-    """Print each distinct reason IfcOpenShell gives for not meshing an element, once (#773)."""
-    text = (str(error).strip().splitlines() or [""])[0]
-    message = f"{type(error).__name__}: {re.sub(r'#[0-9]+', '#N', text)[:200]}"
-    if message not in MESH_ERRORS:
-        MESH_ERRORS.add(message)
-        print(f"IfcOpenShell cannot mesh: {message}")
 
 
 def names_of(element):
@@ -137,6 +126,24 @@ def main():
                         print(f"    name {element.Tag}: {our_names} vs {revit_names}")
         else:
             stats["layer sets whose count differs from Revit's"] += 1
+            # #1805: which way, and whether each name rvt-rs writes is one of Revit's.
+            if not revit_names:
+                stats["layer count: Revit's export names no layers"] += 1
+            else:
+                fewer = len(our_names) < len(revit_names)
+                stats["layer count: rvt-rs fewer than Revit's" if fewer else "layer count: rvt-rs more than Revit's"] += 1
+                if set(our_names) <= set(revit_names):
+                    stats["layer count: every name rvt-rs writes is one of Revit's"] += 1
+                # A membrane has no width, and rvt-rs leaves it out (RE-53).
+                revit_set = ifcopenshell.util.element.get_material(revit, should_skip_usage=True)
+                if revit_set is not None and revit_set.is_a("IfcMaterialLayerSet"):
+                    kept = [
+                        layer.Material.Name if layer.Material else None
+                        for layer in revit_set.MaterialLayers
+                        if layer.LayerThickness > 0
+                    ]
+                    if kept == our_names:
+                        stats["layer count: Revit's names in order once its 0 thick layers are left out"] += 1
             if VERBOSE:
                 print(f"    count {element.Tag}: {our_names} vs {revit_names}")
         # Place the layers.

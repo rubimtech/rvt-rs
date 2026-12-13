@@ -12,7 +12,7 @@
 //! and the entry-point detector.
 //!
 //! Fields 2–5 and the 2016–2023 stream layout still need work. See
-//! `docs/rvt-moat-break-reconnaissance.md` §Q6.5 for the full decode
+//! `docs/format-reconnaissance.md` §Q6.5 for the full decode
 //! state + open questions.
 //!
 //! Wire encoding (observed as of v0.1.2):
@@ -25,6 +25,7 @@
 //! | Other `FieldType` variants | not observed in current ADocument fixtures; retained as raw bytes until a validated wire shape is available |
 
 use crate::control::{PROGRESS_BYTE_INTERVAL, Stage, WalkerControl};
+use crate::le_bytes;
 use crate::{Error, Result, RevitFile, compression, formats, streams};
 
 /// One field's value as read by the walker.
@@ -46,8 +47,8 @@ pub enum InstanceField {
     /// Reference container, 2-column layout: `col_a` is the primary
     /// id list, `col_b` is typically masks or a parallel id stream.
     RefContainer { col_a: Vec<u16>, col_b: Vec<u16> },
-    /// Fixed-size integer primitive (bool / u16 / u32 / i32 / u64 /
-    /// i64). `signed` is `true` for signed variants; `value` is the
+    /// Fixed-size integer primitive (u8 for kind 0x02, i16 for 0x03,
+    /// u32 / i32 / u64 / i64). `signed` is `true` for signed variants; `value` is the
     /// widened 64-bit representation.
     Integer { value: i64, signed: bool, size: u8 },
     /// 32-bit or 64-bit IEEE 754 floating point.
@@ -238,8 +239,11 @@ pub fn write_field_by_type(value: &InstanceField, ty: &formats::FieldType, out: 
                         out.push(0);
                     }
                 }
-                (0x02, 2, InstanceField::Integer { value, .. }) => {
-                    out.extend_from_slice(&(*value as u16).to_le_bytes());
+                (0x02, 1, InstanceField::Integer { value, .. }) => {
+                    out.push(*value as u8);
+                }
+                (0x03, 2, InstanceField::Integer { value, .. }) => {
+                    out.extend_from_slice(&(*value as i16).to_le_bytes());
                 }
                 (0x04, 4, InstanceField::Integer { value, .. })
                 | (0x05, 4, InstanceField::Integer { value, .. }) => {
@@ -295,6 +299,9 @@ pub fn write_field_by_type(value: &InstanceField, ty: &formats::FieldType, out: 
                     (0x0b, InstanceField::Integer { value, .. }) => {
                         out.extend_from_slice(&value.to_le_bytes());
                     }
+                    // An item the reader kept as bytes (an unknown kind, or a
+                    // number that is not physical) goes back as it came.
+                    (_, InstanceField::Bytes(raw)) => out.extend_from_slice(raw),
                     (0x0d, InstanceField::Vector(point)) => {
                         // point = 3 × f64 — walk up to three floats
                         // (shape was emitted by the reader).
@@ -315,7 +322,8 @@ pub fn write_field_by_type(value: &InstanceField, ty: &formats::FieldType, out: 
         (FieldType::Container { kind, .. }, InstanceField::Vector(_))
             if matches!(*kind, 0x01 | 0x02 | 0x04 | 0x05 | 0x07 | 0x0b | 0x0d) =>
         {
-            // L5B-09.5: scalar-base Container round-trips through the
+            // Tracker: L5B-09.5.
+            // A scalar-base Container round-trips through the
             // same `[u32 count][count × element]` wire layout as
             // Vector (reader delegates in the opposite direction).
             // Recurse with a synthesised Vector FieldType so the
@@ -378,36 +386,6 @@ pub fn write_adocument_field(value: &InstanceField, ft: &formats::FieldType, out
         // Everything else delegates to the generic writer.
         _ => write_field_by_type(value, ft, out),
     }
-}
-
-/// Serialise an ADocument instance back to its wire bytes.
-/// Inverse of the read_adocument decode path.
-///
-/// Walks `adoc.fields` in schema order (not decoded order, so the
-/// caller's decoded `InstanceField` list is paired by index with
-/// `schema.fields`) and uses [`write_adocument_field`] per field.
-///
-/// Callers producing a new Global/Latest payload append the result
-/// to the decoded prefix bytes (everything before `entry_offset`),
-/// then pass it to `write_with_patches` as a `CustomPrefix8` stream
-/// patch, which encodes it.
-// Tracker: WRT-02.
-pub fn encode_adocument_fields(
-    schema: &formats::ClassEntry,
-    fields: &[(String, InstanceField)],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (idx, schema_field) in schema.fields.iter().enumerate() {
-        let Some((_, value)) = fields.get(idx) else {
-            break;
-        };
-        if let Some(ft) = schema_field.field_type.as_ref() {
-            write_adocument_field(value, ft, &mut out);
-        } else if let InstanceField::Bytes(raw) = value {
-            out.extend_from_slice(raw);
-        }
-    }
-    out
 }
 
 /// Encode a 2-column reference container — the inverse of
@@ -495,9 +473,8 @@ pub struct ElementProvenance {
     /// Decoder identity (`LevelDecoder`, `generic_decode_instance`,
     /// `ArcWallRecord`, `partition_schema_mvp::floor_plan_loop`, …).
     pub decoder: Option<String>,
-    /// Trust score in `[0.0, 1.0]`. Unspecified constructors default
-    /// to `1.0` so legacy test fixtures stay visible until they set
-    /// an honest score.
+    /// Trust score in `[0.0, 1.0]`. A constructor that sets none gives
+    /// `1.0`, meaning no doubt is recorded.
     pub confidence: f32,
     /// Schema / MVP fields that were required but absent.
     pub missing_required_fields: Vec<String>,
@@ -626,6 +603,19 @@ impl DecodedElement {
     }
 }
 
+/// A stored float as [`InstanceField::Float`], or as its bytes where it is
+/// not a number a model holds ([`crate::le_bytes::physical`]). Every reader
+/// takes a `Float` as a number, so a NaN, an infinity or a magnitude past
+/// any model reached the IFC, glTF and plan SVG as one (#1845). As bytes it
+/// is read as absent and written back unchanged.
+fn float_field(value: f64, size: u8, raw: &[u8]) -> InstanceField {
+    if le_bytes::physical(value) {
+        InstanceField::Float { value, size }
+    } else {
+        InstanceField::Bytes(raw.to_vec())
+    }
+}
+
 /// Read a single `InstanceField` value starting at `bytes[cursor]`
 /// based on the declared `FieldType`. Advances `cursor` past the
 /// consumed bytes. Returns `InstanceField::Bytes(rest)` when the
@@ -657,12 +647,21 @@ pub fn read_field_by_type(
                     *cursor += n.max(1);
                     InstanceField::Bool(b)
                 }
-                (0x02, 2) => {
-                    let v = u16::from_le_bytes([slice[0], slice[1]]) as i64;
-                    *cursor += 2;
+                (0x02, 1) => {
+                    let v = i64::from(slice[0]);
+                    *cursor += 1;
                     InstanceField::Integer {
                         value: v,
                         signed: false,
+                        size: 1,
+                    }
+                }
+                (0x03, 2) => {
+                    let v = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
+                    *cursor += 2;
+                    InstanceField::Integer {
+                        value: v,
+                        signed: true,
                         size: 2,
                     }
                 }
@@ -678,7 +677,7 @@ pub fn read_field_by_type(
                 (0x06, 4) => {
                     let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64;
                     *cursor += 4;
-                    InstanceField::Float { value: v, size: 4 }
+                    float_field(v, 4, &slice[..4])
                 }
                 (0x07, 8) => {
                     let v = f64::from_le_bytes([
@@ -686,7 +685,7 @@ pub fn read_field_by_type(
                         slice[7],
                     ]);
                     *cursor += 8;
-                    InstanceField::Float { value: v, size: 8 }
+                    float_field(v, 8, &slice[..8])
                 }
                 (0x0b, 8) => {
                     let v = i64::from_le_bytes([
@@ -765,7 +764,8 @@ pub fn read_field_by_type(
             InstanceField::Pointer { raw: [a, b] }
         }
         FieldType::Vector { kind, .. } => {
-            // L5B-08: decode vectors of known-size primitive elements
+            // Tracker: L5B-08.
+            // Decode vectors of known-size primitive elements
             // into `InstanceField::Vector(Vec<InstanceField>)`. Wire
             // format for these kinds: `[u32 count][count × element]`
             // where element size is driven by the outer-type byte.
@@ -785,6 +785,17 @@ pub fn read_field_by_type(
                 return InstanceField::Bytes(slice.to_vec());
             }
             let count = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+            if *kind == 0x02 {
+                // RE-325: a `char` is one byte, so this is a byte blob (a PNG,
+                // a zip, RTF) of `count` bytes. Kept whole with its count
+                // prefix, so it writes back verbatim, not one item per byte.
+                let needed = count.saturating_add(4);
+                if slice.len() < needed {
+                    return InstanceField::Bytes(slice.to_vec());
+                }
+                *cursor += needed;
+                return InstanceField::Bytes(slice[..needed].to_vec());
+            }
             // Per-element byte size for kinds we decode directly.
             let elem_size: Option<usize> = match *kind {
                 0x01 => Some(1),
@@ -838,7 +849,7 @@ pub fn read_field_by_type(
                             elem_bytes[6],
                             elem_bytes[7],
                         ]);
-                        InstanceField::Float { value: v, size: 8 }
+                        float_field(v, 8, elem_bytes)
                     }
                     (0x0b, 8) => {
                         let v = i64::from_le_bytes([
@@ -875,9 +886,18 @@ pub fn read_field_by_type(
                                 elem_bytes[off + 6],
                                 elem_bytes[off + 7],
                             ]);
-                            point.push(InstanceField::Float { value: v, size: 8 });
+                            point.push(float_field(v, 8, &elem_bytes[off..off + 8]));
                         }
-                        InstanceField::Vector(point)
+                        // A point is read whole or not at all: one component
+                        // that is not a number leaves the point as its bytes.
+                        if point
+                            .iter()
+                            .all(|p| matches!(p, InstanceField::Float { .. }))
+                        {
+                            InstanceField::Vector(point)
+                        } else {
+                            InstanceField::Bytes(elem_bytes.to_vec())
+                        }
                     }
                     _ => InstanceField::Bytes(elem_bytes.to_vec()),
                 };
@@ -888,7 +908,8 @@ pub fn read_field_by_type(
             InstanceField::Vector(items)
         }
         FieldType::Container { kind, .. } => {
-            // L5B-09.4: scalar-base Container (kinds 0x01/0x02/0x04/
+            // Tracker: L5B-09.4.
+            // A scalar-base Container (kinds 0x01/0x02/0x04/
             // 0x05/0x07/0x0b/0x0d) use the same `[u32 count][count ×
             // element]` wire layout as Vector — the sub=0x0050 tag
             // only distinguishes semantic role (std::set / std::map
@@ -914,8 +935,14 @@ pub fn read_field_by_type(
             *cursor += consumed;
             InstanceField::Bytes(out)
         }
-        // RE-264: what a flagged field's instance bytes hold is not measured.
-        FieldType::Unknown { .. } | FieldType::Flagged { .. } => {
+        // RE-264, RE-323: the pointer arrays and containers and the flagged
+        // fields are classified from the schema and their instances were
+        // measured in the native graphs, not in this walker's record shapes,
+        // so it reads them as it read them when they were `Unknown`.
+        FieldType::Unknown { .. }
+        | FieldType::Flagged { .. }
+        | FieldType::PointerArray { .. }
+        | FieldType::PointerContainer { .. } => {
             // Forward remaining bytes. Callers can inspect them.
             let slice = rem();
             let out = slice.to_vec();
@@ -1126,73 +1153,6 @@ impl Completeness {
 }
 
 impl ADocumentInstance {
-    /// Pointer bytes from the `m_elem_table` field, when the schema
-    /// and decoded payload surfaced it.
-    ///
-    /// ADocument carries a pointer to the document-wide element
-    /// index table — the map from `ElementId` to per-element record
-    /// location in `Global/Latest`. The pointer appears in the
-    /// schema as a field named `m_elem_table` (sometimes
-    /// `m_elemTable` or a normalised variant), typed as
-    /// [`crate::formats::FieldType::Pointer`]. The walker decodes
-    /// the field to [`InstanceField::Pointer`] carrying the raw
-    /// 8-byte `[u32 slot_a][u32 slot_b]` payload.
-    ///
-    /// This helper looks up that field by name (accepting the
-    /// common spelling variants) and returns the raw pointer
-    /// tuple. Returns `None` when:
-    ///
-    /// - No field named `m_elem_table` (or its variants) is
-    ///   present. This happens on older Revit releases where the
-    ///   ADocument wire layout hasn't been fully decoded.
-    /// - The field IS present but wasn't decoded to
-    ///   `InstanceField::Pointer` — e.g. the typed walker fell
-    ///   back to raw `Bytes` when the `FieldType` classification
-    ///   didn't produce a pointer. This is a sign of schema drift
-    ///   or cross-version wire changes.
-    /// - The pointer payload is the sentinel NULL `[0, 0]` or
-    ///   `[0xFFFF_FFFF, 0xFFFF_FFFF]` value (Revit uses both to
-    ///   mean "no element table"; treating them uniformly as
-    ///   `None` matches the walker's semantic).
-    ///
-    /// Non-None return means the pointer exists and is non-null.
-    /// Consuming it (following into the referenced bytes and
-    /// parsing an actual element index) is separate — see the
-    /// `walk_elem_table_*` entry points on `RevitFile`.
-    // Tracker: L5B-01.
-    pub fn elem_table_pointer(&self) -> Option<[u32; 2]> {
-        const NAMES: &[&str] = &[
-            "m_elem_table",
-            "m_elemtable",
-            "elem_table",
-            "elemtable",
-            "elementtable",
-            "m_element_table",
-        ];
-        for (field_name, value) in &self.fields {
-            let norm = field_name
-                .trim_start_matches('m')
-                .trim_start_matches('_')
-                .to_lowercase();
-            let compacted = norm.replace('_', "");
-            let matched = NAMES
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(field_name) || *n == compacted);
-            if !matched {
-                continue;
-            }
-            if let InstanceField::Pointer { raw } = value {
-                // Revit sentinels: [0, 0] = NULL, [!0, !0] = "not
-                // yet set." Both mean "no element table to walk."
-                if *raw == [0, 0] || *raw == [u32::MAX, u32::MAX] {
-                    return None;
-                }
-                return Some(*raw);
-            }
-        }
-        None
-    }
-
     /// Compute completeness markers for this instance. O(n) in the
     /// field count; cheap enough to call ad-hoc.
     pub fn completeness(&self) -> Completeness {
@@ -1513,13 +1473,44 @@ pub fn iter_elements_with_control(
     limits: WalkerLimits,
     control: &WalkerControl,
 ) -> Result<impl Iterator<Item = DecodedElement> + use<>> {
+    let elements = walk_shared(rf, min_score, limits, control)?;
+    Ok(std::sync::Arc::unwrap_or_clone(elements).into_iter())
+}
+
+/// [`iter_elements_with_control`]'s elements as the handle keeps them,
+/// shared rather than copied: a caller that only reads them, such as the
+/// export's diagnostics, takes no copy of each element.
+pub(crate) fn walk_shared(
+    rf: &mut RevitFile,
+    min_score: i64,
+    limits: WalkerLimits,
+    control: &WalkerControl,
+) -> Result<std::sync::Arc<Vec<DecodedElement>>> {
     control.check()?;
-    // B71: an export walks once to write and again for its diagnostics'
+    // Tracker: B71.
+    // An export walks once to write and again for its diagnostics'
     // class counts; the second reuses the first.
     if let Some(elements) = rf.cached_walk(min_score, limits) {
         control.report(Stage::PartitionScan, 1, Some(1));
-        return Ok(Vec::clone(&elements).into_iter());
+        return Ok(elements);
     }
+    // A partition reader under the walk that stops at its work budget is
+    // kept with the file beside the elements, so an export that reads the
+    // walk back still reports the stop (#1833).
+    let stops = crate::budget::Notes::open();
+    let walked = walk_uncached(rf, min_score, limits, control);
+    rf.keep_budget_stops(stops.close());
+    walked
+}
+
+/// [`walk_shared`] when the handle holds no walk for `min_score` and
+/// `limits`: the walk itself, memoised on the handle.
+fn walk_uncached(
+    rf: &mut RevitFile,
+    min_score: i64,
+    limits: WalkerLimits,
+    control: &WalkerControl,
+) -> Result<std::sync::Arc<Vec<DecodedElement>>> {
     control.report(Stage::SchemaParse, 0, None);
     // #1075: both inflates run under the handle's limits, and a limit that
     // stops one is recorded on the handle before the walk fails.
@@ -1600,34 +1591,41 @@ pub fn iter_elements_with_control(
     control.report(Stage::ElementDecode, candidate_total, Some(candidate_total));
     control.report(Stage::PartitionScan, 0, None);
 
+    // What the partition recovery below notes for the diagnostics follows this
+    // walk, which the handle memoises: a walk that runs again, at another
+    // export phase, starts from none.
+    rf.reset_export_notes();
+
     // Partition ArcWall merge (version-gated). Fail closed: only
     // records that pass the standard envelope decoder are emitted.
     if let Ok(version) = rf.layout_release() {
-        if let Ok(scan) =
-            crate::partition_arc_walls::scan_partition_arc_walls_with_limits(rf, version, limits)
-        {
-            for wall in scan.walls {
-                let typed =
-                    crate::elements::arc_wall::ArcWall::from_parts(wall.record, wall.trailer);
-                let decoded = typed.to_decoded_element(&wall.partition, wall.offset);
-                if let Some(id) = decoded.id {
-                    if !seen_ids.insert(id) {
-                        continue;
-                    }
+        let scan = rf.memoised_arc_wall_scan(version, limits);
+        for wall in &scan.walls {
+            let typed = crate::elements::arc_wall::ArcWall::from_parts(wall.record, wall.trailer);
+            let decoded = typed.to_decoded_element(&wall.partition, wall.offset);
+            if let Some(id) = decoded.id {
+                if !seen_ids.insert(id) {
+                    continue;
                 }
-                out.push(decoded);
             }
+            out.push(decoded);
         }
 
         // Partition schema MVP: Level / Material / Room / Floor plan
-        // loops / 2024 ArcWallRectOpening index. Fail closed — no
-        // invented Door/Window typed success.
+        // loops. Fail closed — no invented Door/Window typed success.
         if let Ok(mvp) =
             crate::partition_schema_mvp::recover_partition_schema_mvp(rf, version, limits)
         {
             for decoded in mvp.into_elements() {
                 if let Some(id) = decoded.id {
                     if !seen_ids.insert(id) {
+                        // #1389: the diagnostics count the element records
+                        // an element of an earlier reader set aside.
+                        if decoded.provenance.record_kind.as_deref()
+                            == Some("partition_element_record")
+                        {
+                            rf.note_id_already_held(id);
+                        }
                         continue;
                     }
                 }
@@ -1638,8 +1636,9 @@ pub fn iter_elements_with_control(
 
     control.check()?;
     control.report(Stage::PartitionScan, 1, Some(1));
-    rf.store_walk(min_score, limits, std::sync::Arc::new(out.clone()));
-    Ok(out.into_iter())
+    let out = std::sync::Arc::new(out);
+    rf.store_walk(min_score, limits, std::sync::Arc::clone(&out));
+    Ok(out)
 }
 
 /// Which strategy resolved the ADocument entry offset.
@@ -2213,8 +2212,8 @@ fn heuristic_find(d: &[u8]) -> Option<usize> {
     let mut k = min_start;
     while k + 16 <= d.len() {
         if d[k..k + 8].iter().all(|&b| b == 0) {
-            let next_u32 = u32::from_le_bytes([d[k + 8], d[k + 9], d[k + 10], d[k + 11]]);
-            let next_next = u32::from_le_bytes([d[k + 12], d[k + 13], d[k + 14], d[k + 15]]);
+            let next_u32 = le_bytes::u32_at(d, k + 8)?;
+            let next_next = le_bytes::u32_at(d, k + 12)?;
             if (1..=100).contains(&next_u32) && (next_next == 0xffffffff || next_next <= 0x10000) {
                 return Some(k);
             }
@@ -2514,8 +2513,11 @@ fn read_field(
                 return None;
             }
             let elem_size = 6;
-            let col_bytes = 4 + count * elem_size;
-            let total = 2 * col_bytes;
+            // A caller that raises `max_container_records` lets the file's count reach
+            // a size whose bytes overflow a 32-bit `usize`: fail closed, as
+            // `trial_walk_checked` does for the same wire shape (#1815).
+            let col_bytes = count.checked_mul(elem_size)?.checked_add(4)?;
+            let total = col_bytes.checked_mul(2)?;
             if bytes.len() < total {
                 return None;
             }

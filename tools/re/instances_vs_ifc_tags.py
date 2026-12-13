@@ -2,14 +2,16 @@
 """Score placed-instance ElementIds against a Revit IFC export's Tags (RE-124).
 
 Reads the `category <id> <name> <count> <ids>` lines that
-`examples/probe_re124_revit_2026_records.rs` prints and compares the ids with
+`probes/examples/probe_re124_revit_2026_records.rs` prints and compares the ids with
 the numeric `Tag` of every element of the export, openings and virtual
 elements left out. Prints true and false positives, misses by IFC class, and
 the IFC class each found category lands on.
 
 Usage:
 
-    python3 tools/re/instances_vs_ifc_tags.py <probe-output.txt> <revit-export.ifc>
+    python3 tools/re/instances_vs_ifc_tags.py <probe-output.txt> <revit-export.ifc> [--list]
+
+`--list` is what Measure passes to a probe's scorer; it changes nothing here.
 """
 
 import collections
@@ -19,6 +21,7 @@ import ifcopenshell
 
 
 def main(argv):
+    argv = [arg for arg in argv if arg != "--list"]
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2

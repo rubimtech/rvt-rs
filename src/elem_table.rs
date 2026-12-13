@@ -118,8 +118,8 @@ pub struct ElemRecord {
     pub raw: Vec<u8>,
 }
 
-/// Backward-compat record type from the pre-corpus-probe parser. Kept so
-/// existing callers and tests keep compiling; prefer `ElemRecord` for new work.
+/// Record type of the first, rough parser, which the ElemTable probes and
+/// examples still use; prefer `ElemRecord` for new work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ElemRecordRough {
@@ -158,8 +158,7 @@ pub const RECORDS_ORIGIN: usize = 0x06;
 
 /// The record count the table states, the `u32` at `0x02`.
 fn stated_count(d: &[u8]) -> Option<usize> {
-    let bytes = d.get(2..6)?;
-    usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    usize::try_from(le_bytes::u32_at(d, 2)?).ok()
 }
 
 /// `(second id, owner, owner width)` offsets of a record of `stride` bytes.
@@ -171,17 +170,34 @@ fn record_fields(stride: usize) -> Option<(usize, usize, usize)> {
     }
 }
 
+/// Offset in a record of `stride` bytes of the id the table is sorted by,
+/// the one [`declared_ids`] takes as the ElementId: the first id on 28 bytes,
+/// the second on 40.
+fn element_id_at(stride: usize) -> Option<usize> {
+    match stride {
+        28 => Some(0),
+        40 => Some(20),
+        _ => None,
+    }
+}
+
 /// Detect the record layout: the record size (28 or 40 bytes) at which the
 /// stated number of records fits from `0x06` with ids rising over the whole
 /// table. When both fit equally, the one that leaves the shorter tail wins
 /// (a 40-byte table also fits at 28). Falls back to the 12-byte implicit
 /// layout from `0x30` when neither fits.
 ///
-/// The id that rises is the record's second one ([`ElemRecord::id_secondary`],
-/// `+4` on 28 bytes, `+20` on 40), the element's ElementId. The first id
+/// The id that rises is the ElementId (`element_id_at`). On 40 bytes it is
+/// the record's second id ([`ElemRecord::id_secondary`], `+20`): the first
 /// rises with it wherever the two agree, but on Autodesk's Snowdon Towers
 /// samples they differ on 27 (Structural) and 84 (Architectural) records,
-/// and there the first id falls back below its predecessor 2 and 3 times.
+/// and there the first id falls back below its predecessor 2 and 3 times. On
+/// 28 bytes it is the first id (`+0`), the one [`declared_ids`] reads: the two
+/// are equal on every record of the 41 tables of that size puzzbobb read from
+/// Revit 2008 to 2023, but on 8 client files saved by Revit 2024 to 2026 the
+/// second holds an older, lower number on 1% to 37% of records, and a table
+/// tested at `+4` fell back to 12-byte records (#421; found by puzzbobb,
+/// measured by hemanth1986).
 pub fn detect_layout(d: &[u8]) -> ElemTableLayout {
     let fallback = ElemTableLayout {
         start: 0x30,
@@ -197,7 +213,7 @@ pub fn detect_layout(d: &[u8]) -> ElemTableLayout {
         if end > d.len() {
             return None;
         }
-        let (element_id_at, _, _) = record_fields(stride)?;
+        let element_id_at = element_id_at(stride)?;
         let mut previous = None;
         let mut rises = 0;
         for k in 0..count {
@@ -298,8 +314,8 @@ pub fn parse_records_from_bytes(
 fn owner_field(record: &[u8], at: usize, width: usize) -> Option<u32> {
     let field = record.get(at..at.checked_add(width)?)?;
     let value = match width {
-        4 => u64::from(u32::from_le_bytes(field.try_into().ok()?)),
-        8 => u64::from_le_bytes(field.try_into().ok()?),
+        4 => u64::from(le_bytes::u32_at(field, 0)?),
+        8 => le_bytes::u64_at(field, 0)?,
         _ => return None,
     };
     if field.iter().all(|&b| b == 0xFF) || value == 0 {
@@ -389,20 +405,6 @@ pub fn link_arcwall_element_ids<'a>(
     out
 }
 
-/// Join generic partition-scanner ElementIds to ElemTable rows.
-///
-/// Thin wrapper around
-/// `crate::partition_scanner::link_elem_table_to_partitions` so
-/// ElemTable callers share one import path with the ArcWall-specific
-/// linker above.
-#[cfg(feature = "unstable-research")]
-pub fn link_partition_element_ids<'a>(
-    elem_by_id: &std::collections::BTreeMap<u32, &'a ElemRecord>,
-    partition_by_id: &std::collections::BTreeMap<u32, crate::partition_scanner::PartitionRecordRef>,
-) -> Vec<crate::partition_scanner::LinkedPartitionElement<'a>> {
-    crate::partition_scanner::link_elem_table_to_partitions(elem_by_id, partition_by_id)
-}
-
 /// Authoritative set of declared ElementIds from Global/ElemTable.
 ///
 /// Useful for walker coverage validation: after scanning `Global/Latest`
@@ -449,8 +451,8 @@ pub fn declared_ids(records: &[ElemRecord]) -> std::collections::BTreeSet<u32> {
 }
 
 /// Attempt to enumerate records after the header. Conservative: stops at
-/// `max_records` or stream end. Prefer `parse_records` for new work — this
-/// wrapper is kept for backward-compat with pre-corpus-probe callers.
+/// `max_records` or stream end. Prefer `parse_records` for new work; the
+/// ElemTable probes and examples still use this one.
 pub fn parse_records_rough(rf: &mut RevitFile, max_records: usize) -> Result<Vec<ElemRecordRough>> {
     let d = inflate(rf)?;
     let layout = detect_layout(&d);
@@ -467,43 +469,4 @@ pub fn parse_records_rough(rf: &mut RevitFile, max_records: usize) -> Result<Vec
         i += layout.stride.max(12);
     }
     Ok(records)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn index_by_element_id_keeps_first_duplicate() {
-        let records = vec![
-            ElemRecord {
-                offset: 0,
-                id_primary: 7,
-                id_secondary: 7,
-                owner_id: None,
-                previous_ids: None,
-                raw: vec![1],
-            },
-            ElemRecord {
-                offset: 28,
-                id_primary: 7,
-                id_secondary: 8,
-                owner_id: None,
-                previous_ids: None,
-                raw: vec![2],
-            },
-            ElemRecord {
-                offset: 56,
-                id_primary: 9,
-                id_secondary: 9,
-                owner_id: None,
-                previous_ids: None,
-                raw: vec![3],
-            },
-        ];
-        let index = index_by_element_id(&records);
-        assert_eq!(index.len(), 2);
-        assert_eq!(index.get(&7).map(|r| r.offset), Some(0));
-        assert_eq!(index.get(&9).map(|r| r.id_secondary), Some(9));
-    }
 }

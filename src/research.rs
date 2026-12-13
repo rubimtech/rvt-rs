@@ -15,7 +15,8 @@
 //! ## Partition records
 //!
 //! - [`partition_arc_walls`]: Shared partition ArcWall iteration (RE-15)
-//! - [`partition_area_records`]: Revit 2024 Areas from their partition chain records (#763)
+//! - [`partition_area_boundaries`]: The region an Area occupies among its area boundary lines (RE-317)
+//! - [`partition_area_records`]: Revit 2015 to 2024 Areas from their partition chain records (#763, #1194)
 //! - [`partition_beam_axes`]: Beam location lines from their serialised element data (RE-49)
 //! - [`partition_column_nodes`]: A column's true z-range from its instance geometry node (RE-173)
 //! - [`partition_compound_structure`]: Host types' layers and which side of a wall is its exterior (RE-53)
@@ -24,7 +25,7 @@
 //! - [`partition_curve_fields`]: A duct's or pipe's size and type, from its curve object (RE-134, #96, #35)
 //! - [`partition_design_options`]: Design option sets and their primary options (#319, RE-40)
 //! - [`partition_element_records`]: Partition element-record headers
-//! - [`partition_element_records_2023`]: Revit 2023 partition element records (RE-81, #421), and Revit 2015 to 2022's, which take the same layout (RE-180, RE-181)
+//! - [`partition_element_records_2023`]: Revit 2023 partition element records (RE-81, #421), and Revit 2008 to 2022's, which take the same layout (RE-180, RE-181, RE-259, RE-260)
 //! - [`partition_fitting_sizes`]: A pipe fitting's nominal size, from its own data object (RE-165, #35)
 //! - [`partition_id_objects`]: Serialised objects keyed by their ElementId, found in one pass
 //! - [`partition_ifc_export_overrides`]: Per-element IFC export-type overrides carried in the Revit 2024 partition parameter blocks (#212, RE-22)
@@ -58,6 +59,7 @@
 //!
 //! ## Native records
 //!
+//! - [`native_area_regions`]: An Area's region from Revit's own plan topology, with area-rule offsets and arcs (#1261, RE-333)
 //! - [`native_column_joins`]: The wall a column is first joined to, and the side of it the column stands on (RE-202, #355)
 //! - [`native_connectors`]: A family symbol's connectors, from its own native record and its family's (#528)
 //! - [`native_document`]: Streaming current-record extraction with structural schemas and native IDs
@@ -69,192 +71,126 @@
 //! - [`native_es_catalog`]: File-local Extensible Storage catalog from the owned Global/Latest graph
 //! - [`native_extensible_storage`]: File-local Extensible Storage definitions
 //! - [`native_family_forms`]: Whether a loaded family draws visible geometry with no material, from its embedded document (RE-204, #355)
+//! - [`native_form_geometry`]: A family file's own document, read record by record without the project index (RE-327, #156)
 //! - [`native_graphics_traversal`]: Bounded traversal of saved graphics under the default 3D context
 //! - [`native_index`]: Native project identities and creation-episode UniqueIds
 //! - [`native_instance_materials`]: The materials a family instance's own parameters give it (RE-200, #355)
+//! - [`native_instance_types`]: The type and family of a Revit 2015 to 2023 family instance, from its own native record and the symbol and family records it names (RE-477, #1603)
 //! - [`native_metadata`]: Lossless projections of selected saved metadata from a complete native graph
 //! - [`native_mullion_hosts`]: Which curtain mullions Revit's export draws as an extrusion of their section (RE-243)
+//! - [`native_multistory_stairs`]: The sets of a multistory stair and the Levels each spans, read by member name (#1977, RE-463)
 //! - [`native_parameter_definitions`]: Parameter definitions recovered through native owner-to-definition edges
 //! - [`native_parameters`]: Schema-directed native value prefixes and deferred parameter sets
 //! - [`native_parametric_mesh`]: Bounded UV-grid meshing for decoded parametric surfaces
 //! - [`native_parametric_surface`]: Typed evaluators for the non-planar surfaces observed in saved graphs
+//! - [`native_phases`]: The project's phase order, and the elements a last-phase export leaves out (RE-184, #328)
+//! - [`native_project_units`]: The project's display unit for every spec, from its `UnitsElem` (RE-445)
 //! - [`native_rendered_content`]: Family types whose family is rendered content (RE-202, #355)
-//! - [`native_saved_glb`]: glTF export of native saved meshes, retaining face and material provenance
-//! - [`native_saved_materials`]: Saved material ownership and the default viewport conversion
 //! - [`native_saved_mesh`]: Tessellation of bounded saved planar and cylindrical BRep faces
 //! - [`native_saved_scene`]: Current native saved-graphics extraction with explicit shared-symbol closure
 //! - [`native_segments`]: Forward-only physical partition markers and continuation groups
 //! - [`native_symbol_cuts`]: The outline a door or window cuts in its host, from the native record of the symbol that draws it (RE-215)
 //! - [`native_stairs`]: A Revit 2025 stair run's sketch and type, read by member name from its native records (#357)
 //! - [`native_type_materials`]: The materials a family type's geometry is drawn in (RE-203, #355)
+//! - [`native_wall_cuts`]: The elements a wall's native record names as cutting it, and the boxes of those that cut an opening (RE-321, #1165)
 //! - [`native_wall_types`]: A wall's type Function, from the native records of the wall and its type (RE-185, RE-193)
 //!
 //! ## Other research
 //!
-//! - [`class_tag_map`]: Cross-version class-tag lookup
-//! - [`compound_framing`]: Compound ArcWall (`0x0821`) stamp / marker investigation harness
 //! - [`es_refs`]: ES reference occurrence locator contracts, with no decoder yet
 //! - [`evidence`]: Named evidence tiers and lightweight ledgers
+//! - [`graph_value`]: A compact value for a decoded object graph's fields, exact to `serde_json::Value` (#1694)
 //! - [`identity`]: Document-scoped identity and source-span contracts
-//! - [`rect_opening_index`]: Version-gated decoder for Revit 2024 ArcWallRectOpening 60 B index records (RE-15, #89)
-//! - [`relations`]: Experimental typed-relation domains, SCC condensation, and quarantine
+//! - [`rect_opening_index`]: Revit 2024's 60 B rows RE-15 read as a wall-opening index, which name system elements, not openings (RE-376)
 //! - [`revit_global_ids`]: The IFC `GlobalId` Revit's own exporter gives an element, rebuilt from the file (RE-48)
 //! - [`schema_registry`]: Forward-only Formats/Latest registry framing, without byte-name scanning
+//! - [`views`]: Views, sheets and the viewports placed on them, from a project's native records (#1117)
 // Tracker: D20, B66, B44, B33, M3-03, M3-04, B54, B59, B43, L5B-10.
 
-#[path = "class_tag_map.rs"]
-pub mod class_tag_map;
-#[path = "compound_framing.rs"]
-pub mod compound_framing;
-#[path = "element_record_beam_cuts.rs"]
 pub mod element_record_beam_cuts;
-#[path = "element_record_column_cuts.rs"]
 pub mod element_record_column_cuts;
-#[path = "element_record_level_refs.rs"]
 pub mod element_record_level_refs;
-#[path = "element_record_plan_profiles.rs"]
 pub mod element_record_plan_profiles;
-#[path = "element_record_storeys.rs"]
 pub mod element_record_storeys;
-#[path = "element_record_wall_joins.rs"]
 pub mod element_record_wall_joins;
-#[path = "es_refs.rs"]
 pub mod es_refs;
-#[path = "evidence.rs"]
 pub mod evidence;
-#[path = "identity.rs"]
+/// A project's active site and its shared-coordinates transform (RE-505).
+pub mod geo_location;
+pub mod graph_value;
 pub mod identity;
-#[path = "native_column_joins.rs"]
+pub mod native_area_regions;
 pub mod native_column_joins;
-#[path = "native_connectors.rs"]
 pub mod native_connectors;
-#[path = "native_document.rs"]
 pub mod native_document;
-#[path = "native_duct_shapes.rs"]
 pub mod native_duct_shapes;
-#[path = "native_element.rs"]
 pub mod native_element;
-#[path = "native_element_parameters.rs"]
 pub mod native_element_parameters;
-#[path = "native_element_types.rs"]
 pub mod native_element_types;
-#[path = "native_empty_faces.rs"]
 pub mod native_empty_faces;
-#[path = "native_es_catalog.rs"]
 pub mod native_es_catalog;
-#[path = "native_extensible_storage.rs"]
 pub mod native_extensible_storage;
-#[path = "native_family_forms.rs"]
 pub mod native_family_forms;
-#[path = "native_graphics_traversal.rs"]
+pub mod native_form_geometry;
 pub mod native_graphics_traversal;
-#[path = "native_index.rs"]
 pub mod native_index;
-#[path = "native_instance_materials.rs"]
 pub mod native_instance_materials;
-#[path = "native_metadata.rs"]
+pub mod native_instance_types;
+pub(crate) mod native_json;
 pub mod native_metadata;
-#[path = "native_mullion_hosts.rs"]
 pub mod native_mullion_hosts;
-#[path = "native_parameter_definitions.rs"]
+pub mod native_multistory_stairs;
 pub mod native_parameter_definitions;
-#[path = "native_parameters.rs"]
 pub mod native_parameters;
-#[path = "native_parametric_mesh.rs"]
 pub mod native_parametric_mesh;
-#[path = "native_parametric_surface.rs"]
 pub mod native_parametric_surface;
-#[path = "native_rendered_content.rs"]
+pub mod native_phases;
+pub mod native_project_units;
 pub mod native_rendered_content;
-#[path = "native_saved_glb.rs"]
-pub mod native_saved_glb;
-#[path = "native_saved_materials.rs"]
-pub mod native_saved_materials;
-#[path = "native_saved_mesh.rs"]
 pub mod native_saved_mesh;
-#[path = "native_saved_scene.rs"]
 pub mod native_saved_scene;
-#[path = "native_segments.rs"]
 pub mod native_segments;
-#[path = "native_stairs.rs"]
 pub mod native_stairs;
-#[path = "native_symbol_cuts.rs"]
 pub mod native_symbol_cuts;
-#[path = "native_type_materials.rs"]
 pub mod native_type_materials;
-#[path = "native_wall_types.rs"]
+pub mod native_wall_cuts;
 pub mod native_wall_types;
-#[path = "native_walls.rs"]
 pub mod native_walls;
-#[path = "partition_arc_walls.rs"]
 pub mod partition_arc_walls;
-#[path = "partition_area_records.rs"]
+pub mod partition_area_boundaries;
 pub mod partition_area_records;
-#[path = "partition_beam_axes.rs"]
 pub mod partition_beam_axes;
-#[path = "partition_column_nodes.rs"]
 pub mod partition_column_nodes;
-#[path = "partition_compound_structure.rs"]
 pub mod partition_compound_structure;
-#[path = "partition_connector_pairs.rs"]
 pub mod partition_connector_pairs;
-#[path = "partition_curtain_materials.rs"]
 pub mod partition_curtain_materials;
-#[path = "partition_curve_fields.rs"]
 pub mod partition_curve_fields;
-#[path = "partition_design_options.rs"]
 pub mod partition_design_options;
-#[path = "partition_element_records.rs"]
 pub mod partition_element_records;
-#[path = "partition_element_records_2023.rs"]
 pub mod partition_element_records_2023;
-#[path = "partition_fitting_sizes.rs"]
 pub mod partition_fitting_sizes;
-#[path = "partition_id_objects.rs"]
 pub mod partition_id_objects;
-#[path = "partition_ifc_export_overrides.rs"]
 pub mod partition_ifc_export_overrides;
-#[path = "partition_instance_transforms.rs"]
 pub mod partition_instance_transforms;
-#[path = "partition_level_parameters.rs"]
 pub mod partition_level_parameters;
-#[path = "partition_level_records.rs"]
 pub mod partition_level_records;
-#[path = "partition_materials.rs"]
 pub mod partition_materials;
-#[path = "partition_mep_systems.rs"]
 pub mod partition_mep_systems;
-#[path = "partition_name_candidates.rs"]
 pub mod partition_name_candidates;
-#[path = "partition_names.rs"]
 pub mod partition_names;
-#[path = "partition_phases.rs"]
 pub mod partition_phases;
-#[path = "partition_pipe_axes.rs"]
 pub mod partition_pipe_axes;
-#[path = "partition_roof_slopes.rs"]
 pub mod partition_roof_slopes;
-#[path = "partition_room_boundaries.rs"]
 pub mod partition_room_boundaries;
-#[path = "partition_room_parameters.rs"]
 pub mod partition_room_parameters;
-#[path = "partition_scanner.rs"]
 pub mod partition_scanner;
-#[path = "partition_schema_mvp.rs"]
 pub mod partition_schema_mvp;
-#[path = "partition_stairs.rs"]
 pub mod partition_stairs;
-#[path = "partition_type_materials.rs"]
 pub mod partition_type_materials;
-#[path = "partition_type_parameters.rs"]
 pub mod partition_type_parameters;
-#[path = "partition_type_records.rs"]
 pub mod partition_type_records;
-#[path = "rect_opening_index.rs"]
 pub mod rect_opening_index;
-#[path = "relations.rs"]
-pub mod relations;
-#[path = "revit_global_ids.rs"]
 pub mod revit_global_ids;
-#[path = "schema_registry.rs"]
 pub mod schema_registry;
+pub mod symbol_graphics;
+pub mod views;

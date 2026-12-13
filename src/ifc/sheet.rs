@@ -207,6 +207,16 @@ fn collect_footprints(model: &IfcModel) -> Vec<Footprint> {
         let Some((outer, holes)) = plan_outline(body, &placement) else {
             continue;
         };
+        // Every footprint the sheet draws, and its bounds, comes from here: a
+        // point that is not finite would write NaN into the SVG or blow up
+        // the sheet's scale, whatever upstream made it (#1845).
+        if !outer
+            .iter()
+            .chain(holes.iter().flatten())
+            .all(|(x, y)| x.is_finite() && y.is_finite())
+        {
+            continue;
+        }
         let on_axes = placement.sin.abs() < 1e-12 || placement.cos.abs() < 1e-12;
         let axis_aligned_rectangle = on_axes
             && matches!(body, Body::Extrusion(extrusion) if extrusion.profile_override.is_none());
@@ -273,7 +283,9 @@ fn colors_for_ifc_type(ifc_type: &str) -> (&'static str, &'static str) {
         "IFCBEAM" | "IFCMEMBER" => ("#F87171", "#FEF2F2"),
         "IFCSLAB" | "IFCROOF" | "IFCCOVERING" => ("#909398", "#F5F5F7"),
         "IFCSTAIR" | "IFCRAILING" => ("#92400E", "#FEF3C7"),
-        "IFCFURNITURE" | "IFCFURNISHINGELEMENT" => ("#16A34A", "#F0FDF4"),
+        "IFCFURNITURE" | "IFCFURNISHINGELEMENT" | "IFCSYSTEMFURNITUREELEMENT" => {
+            ("#16A34A", "#F0FDF4")
+        }
         _ => ("#4C4E52", "#FAFAFA"),
     }
 }

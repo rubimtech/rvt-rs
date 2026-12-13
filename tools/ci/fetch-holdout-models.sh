@@ -11,12 +11,19 @@
 set -euo pipefail
 
 PINS="${1:?usage: fetch-holdout-models.sh PINS TARGET_DIR}"
+# The pins are read through a process substitution, whose failure does not stop the script: a missing
+# or empty pins file ran the loop zero times and exited 0, read as "fetched and verified" (#1882).
+[ -r "$PINS" ] || { echo "$PINS: cannot read the pins" >&2; exit 66; }
+grep -qvE '^[[:space:]]*(#|$)' "$PINS" || { echo "$PINS: no pins in it" >&2; exit 66; }
 TARGET="${2:?usage: fetch-holdout-models.sh PINS TARGET_DIR}"
 sha256() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# shellcheck source=tools/ci/fetch-resume.sh
+. "$(dirname "$0")/fetch-resume.sh"
 mkdir -p "$TARGET/holdout"
 while IFS=$'\t' read -r name url sha bytes; do
   file="$TARGET/holdout/$name"
-  if ! curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 --max-time 900 -o "$file" "$url"; then
+  rm -f "$file"
+  if ! fetch_resume "$url" "$file"; then
     echo "could not download $name"
     rm -f "$file"
     exit 2

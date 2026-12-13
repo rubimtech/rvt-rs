@@ -12,14 +12,20 @@
 //! has no `Pset_ProductRequirements` and applies
 //! `Pset_AirSideSystemInformation` to spaces and zones only, and Revit's IFC4
 //! export of the BIM4LCA office gives neither, so rvt-rs must write neither.
-//! A storey or space is matched by its `Name`.
+//! A storey or space is matched by its `Name`. `NumberOfStoreys` is left out
+//! where a storey of Revit's export contains no element, as rvt-rs leaves it
+//! out there: Revit's exporters before and since IFC 26.1 count it otherwise
+//! (RE-263, the maintainer, 2026-10-29). rvt-rs also gives each storey its
+//! Level's type name as `Reference` (RE-275), which Revit's IFC4 exports write
+//! and IFC2X3's `Pset_BuildingStoreyCommon` does not have ([`IFC4_ONLY`]), so
+//! it is left out of the comparison with these IFC2X3 exports.
 //!
 //! Runs against `RVT_PROJECT_CORPUS_DIR`: `RE1-<discipline>.rvt` with
 //! `RE1-<discipline>.ifc`. Skips what is absent.
 
 use rvt::RevitFile;
 use rvt::ifc::{RvtDocExporter, write_step};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 const SETS: &[&str] = &[
@@ -32,6 +38,10 @@ const SETS: &[&str] = &[
 /// The sets of [`SETS`] holding a storey's or space's name in Revit's IFC2X3
 /// export, which rvt-rs's IFC4 export does not write.
 const IFC2X3_NAME_SETS: [&str; 2] = ["Pset_AirSideSystemInformation", "Pset_ProductRequirements"];
+
+/// Properties rvt-rs writes in IFC4 that IFC2X3's definition of their set does
+/// not have, so Revit's IFC2X3 exports of RE1 cannot hold them.
+const IFC4_ONLY: [(&str, &str); 1] = [("Pset_BuildingStoreyCommon", "Reference")];
 
 /// A property set's properties: name -> value as written.
 type Props = BTreeMap<String, String>;
@@ -89,6 +99,20 @@ fn split_args(args: &str) -> Vec<String> {
 
 fn reference(field: &str) -> Option<u64> {
     field.trim().strip_prefix('#')?.parse().ok()
+}
+
+/// Whether every storey of a STEP file contains an element through an
+/// `IfcRelContainedInSpatialStructure` (its sixth argument, the structure).
+fn every_storey_holds_an_element(step: &str) -> bool {
+    let ents = entities(step);
+    let holding: BTreeSet<u64> = ents
+        .values()
+        .filter(|(entity, _)| entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE")
+        .filter_map(|(_, args)| reference(split_args(args).get(5)?))
+        .collect();
+    ents.iter()
+        .filter(|(_, (entity, _))| entity == "IFCBUILDINGSTOREY")
+        .all(|(id, _)| holding.contains(id))
 }
 
 /// Every set of [`SETS`] on a storey, the building or a space.
@@ -159,16 +183,30 @@ fn re1_spatial_property_sets_are_revits() {
             continue;
         }
         models += 1;
-        let theirs = spatial_sets(&std::fs::read_to_string(&reference_ifc).expect("reference IFC"));
+        let reference_step = std::fs::read_to_string(&reference_ifc).expect("reference IFC");
+        let mut theirs = spatial_sets(&reference_step);
         assert!(
             theirs.contains_key(&("building".to_string(), "Pset_BuildingCommon".to_string())),
             "RE1 {discipline}: Revit's building has no Pset_BuildingCommon"
         );
+        if !every_storey_holds_an_element(&reference_step) {
+            let building = ("building".to_string(), "Pset_BuildingCommon".to_string());
+            if let Some(props) = theirs.get_mut(&building) {
+                props.remove("NumberOfStoreys");
+            }
+        }
         let mut rf = RevitFile::open(&rvt).expect("open");
         let result = RvtDocExporter
             .export_with_diagnostics(&mut rf)
             .expect("export");
-        let ours = spatial_sets(&write_step(&result.model));
+        let mut ours = spatial_sets(&write_step(&result.model));
+        for ((_, set), props) in ours.iter_mut() {
+            for (only_set, property) in IFC4_ONLY {
+                if set == only_set {
+                    props.remove(property);
+                }
+            }
+        }
         let differing: Vec<(&(String, String), &Props, Option<&Props>)> = theirs
             .iter()
             .filter(|((_, set), _)| !IFC2X3_NAME_SETS.contains(&set.as_str()))

@@ -5,6 +5,13 @@ This guide walks through adding a decoder for a Revit element class
 already done (ADocument walker); Layer 5b is "per-class decoders
 that produce typed element values from the object graph."
 
+Every registered class already decodes through `SimpleDecoder`: it
+refuses a schema entry for any other class, then walks the class's
+fields in the order `Formats/Latest` declares them. What a class adds
+on top is a typed view (a struct and a `from_decoded` constructor), and,
+only for a class that must fail closed on a malformed instance, a
+decoder of its own.
+
 **Time required per class**: 30–90 minutes for an experienced Rust
 programmer plus access to the `phi-ag/rvt` corpus via `_corpus/`
 (fetched by CI with LFS; can be cloned locally the same way).
@@ -12,8 +19,9 @@ programmer plus access to the `phi-ag/rvt` corpus via `_corpus/`
 **Prerequisites**:
 
 - Read `src/walker.rs` to understand `InstanceField` + `decode_instance`
-- Read `src/elements/level.rs` — it's the reference example this
-  guide walks through
+- Read `src/elements/level.rs` — it's the reference typed view this
+  guide walks through, and `src/elements/simple_decoder.rs`, the
+  decoder every registered class uses
 - Clone the corpus: `git clone --recurse-submodules
   https://github.com/phi-ag/rvt _corpus` in the repo root
 - `cargo test --release --test integration -- field_type_coverage::` passes (sanity
@@ -21,12 +29,12 @@ programmer plus access to the `phi-ag/rvt` corpus via `_corpus/`
 
 ---
 
-## The three-file change
+## The files a decoder change touches
 
 Adding a decoder for `MyClass` touches these files:
 
 ```
-src/elements/my_class.rs                    # decoder impl + typed view
+src/elements/my_class.rs                    # typed view (and a decoder, if it must fail closed)
 src/elements/mod.rs                         # register the decoder, and route production through it
 src/elements/typed_json.rs                  # its typed JSON for the CLI and Python
 tests/python/test_decoded_api.py            # the MVP class list it pins
@@ -43,22 +51,24 @@ schema and inspect its fields:
 
 ```bash
 cargo run --release --bin rvt-schema -- _corpus/examples/Autodesk/racbasicsamplefamily-2024.rfa \
-    | grep -A 20 "class MyClass"
+    --grep MyClass
 ```
 
-Output lists the fields in schema order with their decoded
-`FieldType`. Record the field list — you'll use it for the
-`synth_schema` helper in the tests.
+The text output lists up to eight of the fields in schema order with
+their C++ type signatures; `--format json` gives every field and its
+decoded `FieldType`. Record the field list — you'll use it for
+`from_decoded` and the field-by-field check in Step 5.
 
 If `MyClass` doesn't appear, that's useful: it means the class is
 out of scope for family files and you may need a project `.rvt` in
 the corpus. Check the discovery scripts under `tools/`.
 
-### Step 2 — Create the decoder file
+### Step 2 — Create the typed view
 
-Copy `src/elements/level.rs` as the starting template. Rename
-everything (`LevelDecoder` → `MyClassDecoder`, `Level` → `MyClass`,
-`"Level"` → `"MyClass"`). Shape:
+Copy `src/elements/level.rs` as the starting template (the `cargo
+generate` template in `templates/element-decoder/` writes the same
+shape). Rename `Level` → `MyClass`. The typed view is a struct and a
+`from_decoded` constructor, and it needs no decoder of its own:
 
 ```rust
 //! MyClass — one-line description of the Revit class.
@@ -69,8 +79,41 @@ everything (`LevelDecoder` → `MyClassDecoder`, `Level` → `MyClass`,
 //! | m_foo  | Primitive u32 | some value |
 //! | ... | ... | ... |
 
+use super::level::normalise_field_name;
+use crate::walker::{DecodedElement, InstanceField};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MyClass {
+    pub name: Option<String>,
+    pub foo: Option<i64>,
+    // ... typed fields you want to expose
+}
+
+impl MyClass {
+    pub fn from_decoded(decoded: &DecodedElement) -> Self {
+        let mut out = Self { name: None, foo: None };
+        for (field_name, value) in &decoded.fields {
+            let n = normalise_field_name(field_name);
+            match (n.as_str(), value) {
+                ("name", InstanceField::String(s)) => out.name = Some(s.clone()),
+                ("foo",  InstanceField::Integer { value, .. }) => out.foo = Some(*value),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+```
+
+#### A decoder of its own
+
+A class that production decodes through `MVP_TYPED_CLASSES` (Step 3)
+must fail closed, which `SimpleDecoder` does not do beyond the schema
+name. Give such a class its own `ElementDecoder`, in the same file:
+
+```rust
 use crate::formats;
-use crate::walker::{DecodedElement, ElementDecoder, HandleIndex, InstanceField};
+use crate::walker::{ElementDecoder, HandleIndex};
 use crate::{Error, Result};
 
 pub struct MyClassDecoder;
@@ -108,7 +151,7 @@ impl ElementDecoder for MyClassDecoder {
         // spelling of the field (m_name, m_Name, ...) counts.
         let has_name = decoded.fields.iter().any(|(n, v)| {
             crate::elements::level::normalise_field_name(n) == "name"
-                && matches!(v, InstanceField::String(_))
+                && matches!(v, crate::walker::InstanceField::String(_))
         });
         if !has_name {
             return Err(Error::Malformed {
@@ -119,37 +162,17 @@ impl ElementDecoder for MyClassDecoder {
         Ok(decoded)
     }
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MyClass {
-    pub name: Option<String>,
-    pub foo: Option<i64>,
-    // ... typed fields you want to expose
-}
-
-impl MyClass {
-    pub fn from_decoded(decoded: &DecodedElement) -> Self {
-        let mut out = Self { name: None, foo: None };
-        for (field_name, value) in &decoded.fields {
-            let n = crate::elements::level::normalise_field_name(field_name);
-            match (n.as_str(), value) {
-                ("name", InstanceField::String(s)) => out.name = Some(s.clone()),
-                ("foo",  InstanceField::Integer { value, .. }) => out.foo = Some(*value),
-                _ => {}
-            }
-        }
-        out
-    }
-}
 ```
 
 `decode` is where failing closed happens: production skips an instance
-the decoder rejects, and `decode_instance` itself rejects nothing, so a
-decoder that only checks the schema name marks every same-class candidate
-typed, a truncated one or a false hit included. Before registering it,
-make `decode` return an `Error` for an instance missing a field `MyClass`
-needs, or holding one as `Bytes` or in a type the schema does not give it,
-and for any other check Step 4 lists.
+the decoder rejects, and `decode_instance` itself rejects nothing. A
+decoder that only checks the schema name (which is all `SimpleDecoder`
+does) is not enough on its own: production drops only the two shapes
+below — one with a `Bytes` field and one its typed view reads nothing
+from (#852) — and any other same-class false hit is marked typed. Before
+registering a class of your own, make `decode` return an `Error` for an
+instance missing a field `MyClass` needs, or holding one as `Bytes` or in
+a type the schema does not give it, and for any other check Step 4 lists.
 
 ### Step 3 — Register in the dispatch table
 
@@ -160,15 +183,18 @@ pub mod my_class;     // <-- add this
 
 pub fn all_decoders() -> Vec<Box<dyn ElementDecoder>> {
     vec![
-        Box::new(level::LevelDecoder),
-        Box::new(my_class::MyClassDecoder),   // <-- and this
+        Box::new(SimpleDecoder::new("Level")),
+        Box::new(SimpleDecoder::new("MyClass")),   // <-- and this
     ]
 }
 ```
 
-`decoder_for_class` takes the first decoder registered for a class
-name, so check that `MyClass` has none yet
-(`grep -rn '"MyClass"' src/elements/`).
+Most classes already have their `SimpleDecoder` line; a class that
+needs its own decoder (the section above) replaces it with
+`Box::new(my_class::MyClassDecoder)`. `decoder_for_class` takes the
+first decoder registered for a class name, so check which entry
+`MyClass` has (`grep -rn '"MyClass"' src/elements/`) and never leave
+two.
 
 Production decoding (`walker::iter_elements`) uses a typed decoder only
 for a class listed in `elements::MVP_TYPED_CLASSES`, so add `MyClass`
@@ -191,20 +217,23 @@ or framing for the class, which is format work (see
 [CONTRIBUTING.md](../CONTRIBUTING.md#reverse-engineering-findings)), not the decoder. A class in that
 list is also advertised as typed, so the same change:
 
-- adds its arm to `typed_json::mvp_typed_view`, or the CLI and Python
-  give it `typed: null`;
+- adds its arm to `typed_json::mvp_typed_view`, or it stays untyped:
+  `typed: null` from Python, the key omitted from the CLI;
 - adds it wherever the typed classes are listed: the module doc of
   `src/elements/mod.rs`, the doc comment in `rvt-py/src/lib.rs`, the
   stub `python/rvt/__init__.pyi`, `docs/python.md`, the description in
   `docs/schemas/decoded-elements.schema.json`, the list
-  `tests/python/test_decoded_api.py` pins, and the README's count of
-  them. `git grep -n -E 'Level.{1,6}Wall.{1,6}Floor' -- . ':!CHANGELOG.md' ':!reports'`
-  finds them, and any later copy.
+  `tests/python/test_decoded_api.py` pins, and the counts of them in
+  `docs/evidence.md` and `docs/library.md`. `git grep -n -E 'Level.{1,6}Wall.{1,6}Floor' -- . ':!CHANGELOG.md' ':!reports'`
+  finds the copies that put the three classes on one line, and any later
+  one, but not the stub, the pinned list or `docs/evidence.md`, which wrap
+  or split the names: check those by hand.
 
 ### Step 4 — Write down how it can fail
 
 Unit tests are banned in this repository, synthesized-byte tests
-included. Before writing the decoder, list the ways it could go wrong
+included, the one exception a pure helper in `src/` (CONTRIBUTING.md).
+Before writing the decoder, list the ways it could go wrong
 on real files: a field that is absent on one release, a record of
 another class that happens to parse, a length that runs past the
 stream, a value that is plausible but wrong. Each one becomes a check
@@ -323,16 +352,14 @@ check above fails there on a missing release. Locally,
 `RVT_SAMPLES_DIR=<corpus>/examples/Autodesk cargo test --profile ci --test integration myclass_corpus`
 runs it.
 
-### Step 6 — Document in `CHANGELOG.md`
+### Step 6 — Document in a `changelog.d/` fragment
 
-Add to the `[Unreleased]` section:
+Add `changelog.d/added/<branch-name>.md` (never `CHANGELOG.md` itself):
 
 ```markdown
-### Added
-- **`elements::my_class::MyClassDecoder`** — Layer 5b decoder for
-  Revit's `MyClass` (description). Produces
-  `elements::my_class::MyClass { name, foo, ... }` as the typed
-  view. Covers N fields, measured on <files> against <oracle>
+- **`elements::my_class::MyClass`** — Layer 5b typed view of
+  Revit's `MyClass` (description): `MyClass { name, foo, ... }`
+  over what `SimpleDecoder` decodes. Covers N fields, measured on <files> against <oracle>
   (<counts>, RE-NN); `tests/myclass_corpus.rs` checks it.
 ```
 
@@ -342,7 +369,7 @@ Add to the `[Unreleased]` section:
 - `cargo clippy --all-targets -- -D warnings`
 - `tools/check-local.sh` (fmt, clippy, rustdoc, build, real-file checks)
 - Commit message: `feat(elements): a MyClass decoder (#NNN) (RE-NN)`
-  — reference the GitHub issue (CLASS-xx / M3-xx in `TODO.md`)
+  — reference the GitHub issue (CLASS-xx / M3-xx in `docs/archive/TODO.md`)
 - Open PR referencing the issue
 
 ---
@@ -373,7 +400,8 @@ Field schema types → `InstanceField` variants:
 | Schema field | Wire bytes | `InstanceField` variant |
 |---|---|---|
 | `Primitive { kind: 0x01, size: 1 }` | 1-byte padded bool | `Bool(bool)` |
-| `Primitive { kind: 0x02, size: 2 }` | u16 LE | `Integer { signed: false, size: 2, .. }` |
+| `Primitive { kind: 0x02, size: 1 }` | 1-byte `char` (RE-325) | `Integer { signed: false, size: 1, .. }` |
+| `Primitive { kind: 0x03, size: 2 }` | i16 LE, the C++ `short` (RE-325) | `Integer { signed: true, size: 2, .. }` |
 | `Primitive { kind: 0x04/0x05, size: 4 }` | u32/i32 LE | `Integer { signed: ?, size: 4, .. }` |
 | `Primitive { kind: 0x06, size: 4 }` | f32 LE | `Float { size: 4, .. }` |
 | `Primitive { kind: 0x07, size: 8 }` | f64 LE | `Float { size: 8, .. }` |
@@ -415,7 +443,7 @@ buried in comments. Example:
 //!
 //! - `m_phaseCreated` semantics on R2026 — appears to be a
 //!   PhaseRef but the ID space is different. Tracked as
-//!   `docs/rvt-moat-break-reconnaissance.md` §Q7.X.
+//!   `docs/format-reconnaissance.md` §Q7.X.
 //! - `m_designOption` is `0xFFFFFFFF` on all files in the sample
 //!   corpus; unclear what non-default value looks like. Need a
 //!   project `.rvt` with multiple design options for validation.
@@ -428,9 +456,11 @@ reading git blame.
 
 ## Priority classes for initial adoption
 
-If you're picking which class to tackle, the value-ordered list:
+If you're picking which class to tackle, the value-ordered list. Every
+class in it is already registered through `SimpleDecoder`; what is left
+is its typed view, as for `Level`:
 
-1. **Level** — already done, the reference
+1. **Level** — already done, the reference (Wall, Floor, Door, Window, Room and Material have views too)
 2. **Grid** + **ReferencePlane** — similar shape, small surface
 3. **Material** + **FillPattern** + **LinePattern** — used by every visible element
 4. **Category** + **Subcategory** — foundation for IFC category mapping
@@ -452,7 +482,9 @@ exporter + basic viewer; the rest fill in per-category coverage.
 - Open a GitHub Discussion for "how do I…" questions
 - File an Issue with the `class-decoder` label if you hit a
   blocker that looks like a bug in the scaffold
-- `TODO.md` and `ROADMAP.md` carry the tracked decoder work (the
-  historical L5B-XX planning ids were never checked in)
+- `ROADMAP.md` and the GitHub issues carry the tracked decoder work, and
+  `docs/archive/TODO.md` the older decomposition (the historical
+  L5B-XX ids are `Tracker:` comments in the code, not a checked-in
+  planning document)
 - Read `CONTRIBUTING.md` and `CLEANROOM.md` for the source-
   provenance rules before contributing

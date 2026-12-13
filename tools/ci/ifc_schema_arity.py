@@ -22,7 +22,11 @@ Four checks, all fail-closed:
    Revit classes legitimately have no mapped value (``IfcSpace`` via
    ``Area`` / ``Space``, ``IfcBuildingElementProxy`` via
    ``GenericModel``) are not in that set: writing ``$`` there is the
-   honest answer, and forcing a value would be an invention.
+   honest answer, and forcing a value would be an invention. From Revit
+   2027 the occurrence of ten classes is written without one, as Revit's
+   own export writes none (#1692): the release is read from the
+   project's ``Revit <release> export`` description, and those classes are
+   not required there.
 3. **Placement composition** — a swept solid's ``Position`` must never
    be the same instance as its product's
    ``ObjectPlacement.RelativePlacement``, and for a handful of pinned
@@ -73,6 +77,40 @@ PREDEFINED_TYPE_REQUIRED = {
     "IfcWindow",
 }
 
+# From this Revit release the occurrence of these entities is written without a
+# `PredefinedType` (#1692, `PREDEFINED_TYPE_LEFT_OUT_CLASSES` in
+# src/ifc/category_map.rs): Revit's own export of the 2027 pairs writes none, so a
+# null there is the rule and not a value the writer dropped. The first three are
+# the ones `PREDEFINED_TYPE_REQUIRED` holds of the four the exporter's source
+# leaves out as well (#1716, `PREDEFINED_TYPE_LEFT_OUT_CLASSES_FROM_SOURCE`),
+# which no measured 2027 export holds one of.
+PREDEFINED_TYPE_LEFT_OUT_FROM = 2027
+PREDEFINED_TYPE_LEFT_OUT = {
+    "IfcBeam",
+    "IfcColumn",
+    "IfcCovering",
+    "IfcDoor",
+    "IfcFurniture",
+    "IfcMember",
+    "IfcRailing",
+    "IfcRoof",
+    "IfcSlab",
+    "IfcStair",
+    "IfcStairFlight",
+    "IfcWall",
+    "IfcWindow",
+}
+
+
+def revit_release(model) -> int | None:
+    """The Revit release the export reads, from the project's `Revit <release> export`."""
+    for project in model.by_type("IfcProject"):
+        for text in (project.Description, project.LongName):
+            match = re.fullmatch(r"Revit (\d{4}) export", text or "")
+            if match:
+                return int(match.group(1))
+    return None
+
 
 # #220: the `PredefinedType` values Revit's own exporter writes on the
 # recorded artifact, `IFC Exports/2024_Core_Interior_slim.ifc` (sha256
@@ -110,15 +148,16 @@ WITNESS_PREDEFINED_TYPES = {
 # own axis back in the `Position` slot every one of them moves by the
 # element translation.
 #
-# `synthetic-project` / `synthetic-structural` are the committed
-# fixtures; `20375` / `20345` are a column and a floor slab of the
+# `synthetic-project` / `synthetic-structural` are the synthetic pair
+# the integration tests write (CI validates it as written, and
+# tests/fixtures/ keeps the viewer's copies); `20375` / `20345` are a column and a floor slab of the
 # recorded artifact, whose fixed values were read back out of the
 # export at 1e-9 agreement with the composition below.
 PLACEMENT_PROBES = {
-    # tests/fixtures/synthetic-project.ifc
+    # synthetic-project.ifc
     ("IfcWall", "W-N-001"): (-3.048, 2.9464, 0.0),
     ("IfcSlab", "SLAB-001"): (-3.048, -1.524, -0.3048),
-    # tests/fixtures/synthetic-structural.ifc
+    # synthetic-structural.ifc
     ("IfcColumn", "C-W12x26-1"): (-0.082423, -0.15494, 0.0),
     # The recorded artifact: a 24" x 24" column on Level 1 and an
     # arch topping slab, both of the 2024 Core Interior project.
@@ -212,7 +251,13 @@ def check_predefined_types(ifc_path: Path, model=None) -> Counter:
     model = model if model is not None else ifcopenshell.open(str(ifc_path))
     populated: Counter = Counter()
     failures: list[str] = []
-    for ifc_class in sorted(PREDEFINED_TYPE_REQUIRED):
+    release = revit_release(model)
+    left_out = (
+        PREDEFINED_TYPE_LEFT_OUT
+        if release is not None and release >= PREDEFINED_TYPE_LEFT_OUT_FROM
+        else set()
+    )
+    for ifc_class in sorted(PREDEFINED_TYPE_REQUIRED - left_out):
         try:
             instances = model.by_type(ifc_class, include_subtypes=False)
         except Exception:  # noqa: BLE001 - class absent from this schema

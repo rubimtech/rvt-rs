@@ -192,15 +192,10 @@
             "ElementIdRef": {
               "type": "object",
               "required": [
-                "referenced_tag",
-                "sub"
+                "referenced_tag"
               ],
               "properties": {
                 "referenced_tag": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "sub": {
                   "type": "integer",
                   "minimum": 0
                 }
@@ -341,6 +336,53 @@
                 },
                 "base": {
                   "$ref": "#/$defs/field_type"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "PointerArray"
+          ],
+          "properties": {
+            "PointerArray": {
+              "type": "object",
+              "required": [
+                "modifier",
+                "count"
+              ],
+              "properties": {
+                "modifier": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "PointerContainer"
+          ],
+          "properties": {
+            "PointerContainer": {
+              "type": "object",
+              "required": [
+                "modifier"
+              ],
+              "properties": {
+                "modifier": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
                 }
               }
             }

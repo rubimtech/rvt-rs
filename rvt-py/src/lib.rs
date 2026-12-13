@@ -37,9 +37,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::useless_conversion)]
 
-use pyo3::exceptions::{PyFileNotFoundError, PyIOError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyList};
 
 use rvt::{RevitFile as RustRevitFile, elem_table, elements, ifc, walker};
 
@@ -74,29 +74,188 @@ fn parse_export_quality_mode(mode: &str) -> PyResult<ifc::ExportQualityMode> {
     ifc::ExportQualityMode::parse(mode).map_err(to_py_val)
 }
 
+/// The `phase` argument of an export: a phase's name (`str`), its ElementId
+/// (`int`), or `None` for the project's last phase. A name is matched first and
+/// an ElementId only when no phase has that name, as `rvt-ifc --phase` does.
+fn phase_argument(phase: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    let Some(phase) = phase.filter(|phase| !phase.is_none()) else {
+        return Ok(None);
+    };
+    if phase.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "phase must be a phase name (str), an ElementId (int) or None, not a bool",
+        ));
+    }
+    if let Ok(name) = phase.extract::<String>() {
+        return Ok(Some(name));
+    }
+    if let Ok(id) = phase.extract::<i64>() {
+        return Ok(Some(id.to_string()));
+    }
+    Err(PyTypeError::new_err(
+        "phase must be a phase name (str), an ElementId (int) or None",
+    ))
+}
+
+/// A `RuntimeWarning` with `message`.
+fn warn_runtime(py: Python<'_>, message: &str) -> PyResult<()> {
+    let category = py.import("builtins")?.getattr("RuntimeWarning")?;
+    py.import("warnings")?
+        .call_method1("warn", (message, category))?;
+    Ok(())
+}
+
+/// What a result says when the project's last phase holds no room and no phase
+/// was named, so its rooms are those of an earlier phase (#1359): `what` is the
+/// result ("the export writes"), `rooms` how many where the call knows, and
+/// `choose` how the caller names the phase.
+fn room_fallback_message(what: &str, phase: &str, rooms: Option<usize>, choose: &str) -> String {
+    let rooms = rooms.map_or_else(|| "the rooms".to_string(), |n| format!("the {n} room(s)"));
+    format!(
+        "the project's last phase holds no room, so {what} {rooms} of {phase:?}, the latest phase that holds any; every other element is of the last phase. {choose} to choose the phase exactly; naming the last phase writes no room"
+    )
+}
+
+/// How an export names the phase.
+const CHOOSE_BY_PHASE_ARGUMENT: &str = "Pass phase= (a phase's name or ElementId)";
+
+/// How a read of the elements names it: it takes the phase the handle holds.
+const CHOOSE_BY_EXPORT: &str = "Export with phase= (write_ifc, export_diagnostics or schedule_csv; the handle keeps the phase it names)";
+
+/// Warn, as [`room_fallback_message`] says, if the handle's default export
+/// falls back to an earlier phase's rooms.
+fn warn_room_fallback(
+    py: Python<'_>,
+    rf: &mut RustRevitFile,
+    what: &str,
+    choose: &str,
+) -> PyResult<()> {
+    if let Some(fallback) = rf.room_phase_fallback() {
+        let phase = fallback
+            .name
+            .unwrap_or_else(|| format!("ElementId {}", fallback.id));
+        warn_runtime(py, &room_fallback_message(what, &phase, None, choose))?;
+    }
+    Ok(())
+}
+
+/// The default IFC export of `rf` (`ifc::run_export_with_limits`, the build `rvt-ifc`
+/// runs), drawing every boxed element from its saved mesh (Revit 2023 to
+/// 2027) when `saved_meshes`, at `phase` (`None`: the project's last). Saved
+/// graphics only improve bodies: when they cannot be read, or an element's
+/// decode only in part, the export keeps the bodies it has and a
+/// `RuntimeWarning` says so. A phase the file lacks raises
+/// `ValueError`, listing the file's phases. `element_provenance` also lists
+/// where each decoded element was read from in the diagnostics (#1325), and
+/// `export_decisions` each fail-closed decision per element (#1326).
+///
+/// The GIL is released for the decode (#1884): other Python threads run
+/// meanwhile. The handle stays borrowed for the call, so a second call on it
+/// from another thread raises `RuntimeError`, as pyo3 does for any method of a
+/// `#[pyclass]` that takes `&mut self`.
+#[allow(clippy::too_many_arguments)]
+fn export_run(
+    py: Python<'_>,
+    rf: &mut RustRevitFile,
+    mode: ifc::ExportQualityMode,
+    walker_limits: walker::WalkerLimits,
+    saved_meshes: bool,
+    phase: Option<String>,
+    element_provenance: bool,
+    export_decisions: bool,
+) -> PyResult<ifc::ExportRun> {
+    let options = ifc::ExportOptions::default()
+        .with_mode(mode)
+        .with_saved_meshes(if saved_meshes {
+            ifc::SavedMeshChoice::Default
+        } else {
+            ifc::SavedMeshChoice::Off
+        })
+        .with_phase(phase)
+        .with_element_provenance(element_provenance)
+        .with_export_decisions(export_decisions);
+    let run = py
+        .detach(|| ifc::run_export_with_limits(rf, &options, walker_limits))
+        .map_err(to_py_val)?;
+    for note in &run.notes {
+        // A step that did not run, and a saved mesh that decoded only in part,
+        // whose element keeps its box (#1884).
+        let partial_mesh =
+            matches!(note, ifc::ExportNote::SavedMeshes { partial, .. } if *partial > 0);
+        if note.skipped().is_some() || partial_mesh {
+            warn_runtime(py, &note.to_string())?;
+        }
+    }
+    if let Some(fallback) = &run.diagnostics.room_phase_fallback {
+        warn_runtime(
+            py,
+            &room_fallback_message(
+                "the export writes",
+                &fallback.phase,
+                Some(fallback.rooms),
+                CHOOSE_BY_PHASE_ARGUMENT,
+            ),
+        )?;
+    }
+    Ok(run)
+}
+
 fn write_ifc_with_quality_mode(
+    py: Python<'_>,
     rf: &mut RustRevitFile,
     mode: ifc::ExportQualityMode,
     allow_partial: bool,
+    saved_meshes: bool,
+    phase: Option<String>,
 ) -> PyResult<String> {
-    write_ifc_with_quality_mode_and_limits(rf, mode, walker::WalkerLimits::default(), allow_partial)
+    write_ifc_with_quality_mode_and_limits(
+        py,
+        rf,
+        mode,
+        walker::WalkerLimits::default(),
+        allow_partial,
+        saved_meshes,
+        phase,
+    )
 }
 
 fn write_ifc_with_quality_mode_and_limits(
+    py: Python<'_>,
     rf: &mut RustRevitFile,
     mode: ifc::ExportQualityMode,
     walker_limits: walker::WalkerLimits,
     allow_partial: bool,
+    saved_meshes: bool,
+    phase: Option<String>,
 ) -> PyResult<String> {
-    let result = ifc::RvtDocExporter
-        .export_with_diagnostics_mode_and_limits(rf, mode, walker_limits)
-        .map_err(to_py_val)?;
-    // #1075: a stream a resource limit kept from being read leaves the
-    // export without what it holds; refuse unless the caller accepts that.
-    if !allow_partial && !rf.unread_streams().is_empty() {
+    let run = export_run(
+        py,
+        rf,
+        mode,
+        walker_limits,
+        saved_meshes,
+        phase,
+        false,
+        false,
+    )?;
+    // #1833: a reader that stopped at its work budget leaves out what it would
+    // have read, and the IFC is still written, with a warning (Griffin,
+    // 2026-11-12, "Write it, with a warning").
+    if let Some(stops) = run.diagnostics.work_budget_stops() {
+        let mut message = String::from(
+            "readers stopped at a work budget, so the IFC leaves out what they would have read:",
+        );
+        for (reader, times) in stops {
+            message.push_str(&format!("\n  {reader} stopped {times} time(s)"));
+        }
+        warn_runtime(py, &message)?;
+    }
+    // #1075: a stream a resource limit kept from being read leaves the export
+    // without what it holds; refuse unless the caller accepts that.
+    if !allow_partial && run.diagnostics.is_partial() {
         let mut message =
             String::from("part of the file was not read, so the IFC would be incomplete:");
-        for stream in rf.unread_streams() {
+        for stream in &run.unread {
             message.push_str(&format!("\n  {stream}"));
         }
         message.push_str(
@@ -104,8 +263,19 @@ fn write_ifc_with_quality_mode_and_limits(
         );
         return Err(PyValueError::new_err(message));
     }
-    mode.validate(&result.diagnostics).map_err(to_py_val)?;
-    Ok(ifc::write_step(&result.model))
+    mode.validate(&run.diagnostics).map_err(to_py_val)?;
+    // The streaming writer refuses a model holding a non-finite number, which
+    // the text-returning one would write into a file no IFC reader opens.
+    let mut out = Vec::new();
+    py.detach(|| {
+        ifc::step_writer::write_step_to(
+            &run.model,
+            &ifc::step_writer::StepOptions::default(),
+            &mut out,
+        )
+    })
+    .map_err(to_py_val)?;
+    String::from_utf8(out).map_err(to_py_val)
 }
 
 /// What the `saved_meshes` argument asks of the exporter: `"none"`, `"auto"`
@@ -343,6 +513,21 @@ struct PyRevitFile {
     walker_limits: walker::WalkerLimits,
 }
 
+impl PyRevitFile {
+    /// The phase an export through this handle names, from its `phase`
+    /// argument: the one given, or none, which is the project's last. The
+    /// handle keeps the phase it was given, so a call that names none first
+    /// takes it back to the last. A phase the file lacks is refused where the
+    /// export sets it, before any export runs.
+    fn phase_for_export(&mut self, phase: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+        let phase = phase_argument(phase)?;
+        if phase.is_none() && self.inner.export_phase().is_some() {
+            self.inner.clear_export_phase();
+        }
+        Ok(phase)
+    }
+}
+
 #[pymethods]
 impl PyRevitFile {
     /// Open a Revit file with optional size limits.
@@ -361,6 +546,7 @@ impl PyRevitFile {
     #[pyo3(signature = (path, max_file_bytes=None, max_stream_bytes=None, max_inflate_bytes=None, max_walker_scan_bytes=None, max_walker_candidates=None, max_walker_trial_offsets=None, max_walker_record_decode_bytes=None, max_walker_container_records=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         path: &str,
         max_file_bytes: Option<u64>,
         max_stream_bytes: Option<u64>,
@@ -390,7 +576,9 @@ impl PyRevitFile {
             max_container_records: max_walker_container_records
                 .unwrap_or(walker_default.max_container_records),
         };
-        let inner = RustRevitFile::open_with_limits(path, limits).map_err(to_py_io)?;
+        let inner = py
+            .detach(|| RustRevitFile::open_with_limits(path, limits))
+            .map_err(to_py_io)?;
         Ok(Self {
             inner,
             walker_limits,
@@ -710,18 +898,31 @@ impl PyRevitFile {
     /// `read_adocument()`. `typed` is the typed projection
     /// (`Level` / `Wall` / `Floor` / `Door` / `Window` / `Room` /
     /// `Material`) or `None` for other classes.
+    ///
+    /// The elements are those of the export at the phase the handle holds:
+    /// the project's last until an export names another (`write_ifc(phase=...)`).
+    /// Where the last holds no room, the rooms are those of the latest phase
+    /// that holds any, and a `RuntimeWarning` says so.
     fn decoded_elements<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let elements: Vec<_> = walker::iter_elements_with_limits(
-            &mut self.inner,
-            walker::PRODUCTION_ELEMENT_MIN_SCORE,
-            self.walker_limits,
-        )
-        .map_err(to_py_val)?
-        .collect();
+        let walker_limits = self.walker_limits;
+        let elements: Vec<_> = py
+            .detach(|| {
+                walker::iter_elements_with_limits(
+                    &mut self.inner,
+                    walker::PRODUCTION_ELEMENT_MIN_SCORE,
+                    walker_limits,
+                )
+                .map(|found| found.collect::<Vec<_>>())
+            })
+            .map_err(to_py_val)?;
+        if elements.iter().any(|element| element.class == "Room") {
+            warn_room_fallback(py, &mut self.inner, "the result includes", CHOOSE_BY_EXPORT)?;
+        }
 
-        // Revit 2023 to 2027 only; a file whose parameters cannot be read
+        // Revit 2015 to 2027 only; a file whose parameters cannot be read
         // keeps its elements, with a warning.
-        let saved = elements::parameters::saved_parameters_lossy(&mut self.inner, &elements);
+        let saved =
+            py.detach(|| elements::parameters::saved_parameters_lossy(&mut self.inner, &elements));
         for warning in &saved.diagnostics.warnings {
             let message = std::ffi::CString::new(warning.message.as_str()).unwrap_or_default();
             PyErr::warn(
@@ -744,21 +945,29 @@ impl PyRevitFile {
     ///
     /// Returns `{ "total": int, "by_class": dict[str, int] }`.
     /// The `total` value matches
-    /// `export_diagnostics()["decoded"]["production_walker_elements"]`.
+    /// `export_diagnostics()["decoded"]["production_walker_elements"]`. The
+    /// phase is `decoded_elements`'s.
     fn element_counts<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let mut by_class = std::collections::BTreeMap::<String, usize>::new();
-        let mut total = 0usize;
-        for element in walker::iter_elements_with_limits(
-            &mut self.inner,
-            walker::PRODUCTION_ELEMENT_MIN_SCORE,
-            self.walker_limits,
-        )
-        .map_err(to_py_val)?
-        {
-            total += 1;
-            *by_class.entry(element.class).or_insert(0) += 1;
-        }
+        let walker_limits = self.walker_limits;
+        let (total, by_class) = py
+            .detach(|| -> Result<_, rvt::Error> {
+                let mut by_class = std::collections::BTreeMap::<String, usize>::new();
+                let mut total = 0usize;
+                for element in walker::iter_elements_with_limits(
+                    &mut self.inner,
+                    walker::PRODUCTION_ELEMENT_MIN_SCORE,
+                    walker_limits,
+                )? {
+                    total += 1;
+                    *by_class.entry(element.class).or_insert(0) += 1;
+                }
+                Ok((total, by_class))
+            })
+            .map_err(to_py_val)?;
 
+        if by_class.contains_key("Room") {
+            warn_room_fallback(py, &mut self.inner, "the counts include", CHOOSE_BY_EXPORT)?;
+        }
         let out = PyDict::new(py);
         out.set_item("total", total)?;
         out.set_item("by_class", by_class)?;
@@ -766,7 +975,7 @@ impl PyRevitFile {
     }
 
     /// Produce an IFC4 STEP string for this Revit file via
-    /// `ifc::RvtDocExporter`. Document-level export — project name,
+    /// `ifc::run_export_with_limits`. Document-level export — project name,
     /// description, units, classifications. Raises `ValueError` if
     /// the file can't be parsed far enough to produce a model, or if
     /// `mode` quality gates are not met.
@@ -782,16 +991,40 @@ impl PyRevitFile {
     /// `ValueError`.
     ///
     /// Raises `ValueError` when a resource limit kept part of the file from
-    /// being read (`unread_streams()` lists it), unless
-    /// `allow_partial=True`.
-    #[pyo3(signature = (mode = "scaffold", allow_partial = false))]
-    fn write_ifc(&mut self, mode: &str, allow_partial: bool) -> PyResult<String> {
+    /// being read (`unread_streams()` lists it), unless `allow_partial=True`.
+    /// A reader that stopped at its work budget leaves out what it would have
+    /// read, and the IFC is still returned, with a `RuntimeWarning` naming it.
+    ///
+    /// Every element of a Revit 2023 to 2027 file that would be a bounding
+    /// box is drawn from the mesh Revit saved for it where all of a mesh
+    /// decodes, as `rvt-ifc` draws them; `saved_meshes=False` keeps their
+    /// bounding boxes (`rvt-ifc --no-saved-meshes`). On Revit 2024 to 2027 files a wall that
+    /// embeds a curtain wall is drawn from its saved mesh too where Revit
+    /// raised its base, and `saved_meshes=False` keeps its record's body.
+    ///
+    /// `phase` (a phase's name or its ElementId, default the project's last)
+    /// exports that phase, as `rvt-ifc --phase` does: an element that does not
+    /// exist in it, and a room whose own phase is not it, are left out. A
+    /// phase the file lacks raises `ValueError`, listing the file's phases.
+    #[pyo3(signature = (mode = "scaffold", allow_partial = false, saved_meshes = true, phase = None))]
+    fn write_ifc(
+        &mut self,
+        py: Python<'_>,
+        mode: &str,
+        allow_partial: bool,
+        saved_meshes: bool,
+        phase: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
         let mode = parse_export_quality_mode(mode)?;
+        let phase = self.phase_for_export(phase)?;
         write_ifc_with_quality_mode_and_limits(
+            py,
             &mut self.inner,
             mode,
             self.walker_limits,
             allow_partial,
+            saved_meshes,
+            phase,
         )
     }
 
@@ -913,21 +1146,47 @@ impl PyRevitFile {
 
     /// Spreadsheet schedule of the decoded model as CSV text
     /// (`rvt::ifc::schedule_csv`): `kind="elements"` (every building
-    /// element: type, level, material, placement, size, host) or
-    /// `kind="rooms"` (number, name, level). `metric=True` writes lengths in
+    /// element the IFC export writes, on the storey it puts it on: type,
+    /// level, material, placement, size, host) or
+    /// `kind="rooms"` (every space the export writes: number, name, level,
+    /// area, and `space_kind`, which says whether it is a room, an Area, a
+    /// Revit Space or a family instance). `metric=True` writes lengths in
     /// metres; `excel=True` prefixes a UTF-8 byte-order mark for Excel on
     /// Windows. Only decoded values are written; unknowns are empty cells.
-    #[pyo3(signature = (kind = "elements", metric = false, excel = false))]
-    fn schedule_csv(&mut self, kind: &str, metric: bool, excel: bool) -> PyResult<String> {
+    /// `phase` (a phase's name or its ElementId, default the project's last)
+    /// schedules that export phase, as `rvt-schedule --phase` does.
+    #[pyo3(signature = (kind = "elements", metric = false, excel = false, phase = None))]
+    fn schedule_csv(
+        &mut self,
+        py: Python<'_>,
+        kind: &str,
+        metric: bool,
+        excel: bool,
+        phase: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
         use rvt::ifc::schedule_csv::{CsvOptions, LengthUnit, elements_csv, rooms_csv};
-        let model = ifc::RvtDocExporter
-            .export_with_diagnostics_mode_and_limits(
-                &mut self.inner,
-                ifc::ExportQualityMode::Scaffold,
-                self.walker_limits,
-            )
+        // The model `rvt-schedule` builds: the document exporter alone, at the
+        // phase set on the handle first.
+        if let Some(phase) = self.phase_for_export(phase)? {
+            self.inner.set_export_phase(&phase).map_err(to_py_val)?;
+        }
+        let walker_limits = self.walker_limits;
+        let model = py
+            .detach(|| {
+                ifc::RvtDocExporter.export_with_diagnostics_mode_and_limits(
+                    &mut self.inner,
+                    ifc::ExportQualityMode::Scaffold,
+                    walker_limits,
+                )
+            })
             .map_err(to_py_val)?
             .model;
+        warn_room_fallback(
+            py,
+            &mut self.inner,
+            "the schedule lists",
+            CHOOSE_BY_PHASE_ARGUMENT,
+        )?;
         let options = CsvOptions {
             unit: if metric {
                 LengthUnit::Metres
@@ -937,8 +1196,8 @@ impl PyRevitFile {
             excel_bom: excel,
         };
         match kind {
-            "elements" => Ok(elements_csv(&model, &options)),
-            "rooms" => Ok(rooms_csv(&model, &options)),
+            "elements" => Ok(py.detach(|| elements_csv(&model, &options))),
+            "rooms" => Ok(py.detach(|| rooms_csv(&model, &options))),
             other => Err(PyValueError::new_err(format!(
                 "unknown schedule kind {other:?}; expected \"elements\" or \"rooms\""
             ))),
@@ -949,16 +1208,64 @@ impl PyRevitFile {
     ///
     /// The returned string matches `rvt-ifc --diagnostics` and is intended
     /// for bug reports, support bundles, and automated readiness checks.
-    fn export_diagnostics_json(&mut self) -> PyResult<String> {
-        let result = ifc::RvtDocExporter
-            .export_with_diagnostics_and_limits(&mut self.inner, self.walker_limits)
-            .map_err(to_py_val)?;
-        serde_json::to_string(&result.diagnostics).map_err(to_py_val)
+    /// `saved_meshes` is `write_ifc`'s: the diagnostics describe the export
+    /// it writes.
+    ///
+    /// `phase` is `write_ifc`'s: the diagnostics describe the export it writes.
+    ///
+    /// `element_provenance` (default `False`) also lists where each decoded
+    /// element was read from, as `rvt-ifc --element-provenance` does
+    /// (`decoded.element_provenance`): much larger than the rest of the
+    /// diagnostics, so off unless asked for.
+    ///
+    /// `export_decisions` (default `False`) also lists each fail-closed
+    /// decision per element (`export_decisions`, as `rvt-ifc
+    /// --export-decisions`): why an element was left out, a body is only its
+    /// record's box, an opening was not cut or an outline was not read,
+    /// bounded per reason.
+    #[pyo3(signature = (saved_meshes = true, phase = None, element_provenance = false, export_decisions = false))]
+    fn export_diagnostics_json(
+        &mut self,
+        py: Python<'_>,
+        saved_meshes: bool,
+        phase: Option<&Bound<'_, PyAny>>,
+        element_provenance: bool,
+        export_decisions: bool,
+    ) -> PyResult<String> {
+        let phase = self.phase_for_export(phase)?;
+        let run = export_run(
+            py,
+            &mut self.inner,
+            ifc::ExportQualityMode::Scaffold,
+            self.walker_limits,
+            saved_meshes,
+            phase,
+            element_provenance,
+            export_decisions,
+        )?;
+        py.detach(|| serde_json::to_string(&run.diagnostics))
+            .map_err(to_py_val)
     }
 
     /// Produce the default IFC export diagnostics as a Python dict.
-    fn export_diagnostics<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let json = self.export_diagnostics_json()?;
+    /// `element_provenance` and `export_decisions` are
+    /// `export_diagnostics_json`'s.
+    #[pyo3(signature = (saved_meshes = true, phase = None, element_provenance = false, export_decisions = false))]
+    fn export_diagnostics<'py>(
+        &mut self,
+        py: Python<'py>,
+        saved_meshes: bool,
+        phase: Option<&Bound<'py, PyAny>>,
+        element_provenance: bool,
+        export_decisions: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let json = self.export_diagnostics_json(
+            py,
+            saved_meshes,
+            phase,
+            element_provenance,
+            export_decisions,
+        )?;
         let json_module = py.import("json")?;
         json_module.call_method1("loads", (json,))
     }
@@ -1032,15 +1339,25 @@ impl PyRevitFile {
 
 /// One-shot helper: open a Revit file, run the document-level IFC
 /// exporter, return the STEP string. Equivalent to
-/// `rvt.RevitFile(path).write_ifc(mode, allow_partial)`: raises
-/// `ValueError` when a resource limit kept part of the file from being read,
-/// unless `allow_partial=True`.
+/// `rvt.RevitFile(path).write_ifc(mode, allow_partial, saved_meshes)`:
+/// raises `ValueError` when a resource limit kept part of the file from being
+/// read, unless `allow_partial=True`, warns where a reader stopped at its work
+/// budget, and draws doors and windows from their
+/// saved meshes unless `saved_meshes=False`.
 #[pyfunction]
-#[pyo3(signature = (path, mode = "scaffold", allow_partial = false))]
-fn rvt_to_ifc(path: &str, mode: &str, allow_partial: bool) -> PyResult<String> {
-    let mut rf = RustRevitFile::open(path).map_err(to_py_io)?;
+#[pyo3(signature = (path, mode = "scaffold", allow_partial = false, saved_meshes = true, phase = None))]
+fn rvt_to_ifc(
+    py: Python<'_>,
+    path: &str,
+    mode: &str,
+    allow_partial: bool,
+    saved_meshes: bool,
+    phase: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
+    let mut rf = py.detach(|| RustRevitFile::open(path)).map_err(to_py_io)?;
     let mode = parse_export_quality_mode(mode)?;
-    write_ifc_with_quality_mode(&mut rf, mode, allow_partial)
+    let phase = phase_argument(phase)?;
+    write_ifc_with_quality_mode(py, &mut rf, mode, allow_partial, saved_meshes, phase)
 }
 
 /// Document identity for the file at `path` without loading the whole
@@ -1059,14 +1376,33 @@ fn read_metadata<'py>(py: Python<'py>, path: &str, redact: bool) -> PyResult<Bou
 }
 
 /// One-shot helper: open a Revit file, run the default IFC exporter,
-/// and return the JSON diagnostics sidecar.
+/// and return the JSON diagnostics sidecar of the export `rvt_to_ifc`
+/// writes with the same `saved_meshes`. `element_provenance` and
+/// `export_decisions` are `RevitFile.export_diagnostics_json`'s.
 #[pyfunction]
-fn rvt_to_ifc_diagnostics(path: &str) -> PyResult<String> {
-    let mut rf = RustRevitFile::open(path).map_err(to_py_io)?;
-    let result = ifc::RvtDocExporter
-        .export_with_diagnostics(&mut rf)
-        .map_err(to_py_val)?;
-    serde_json::to_string(&result.diagnostics).map_err(to_py_val)
+#[pyo3(signature = (path, saved_meshes = true, phase = None, element_provenance = false, export_decisions = false))]
+fn rvt_to_ifc_diagnostics(
+    py: Python<'_>,
+    path: &str,
+    saved_meshes: bool,
+    phase: Option<&Bound<'_, PyAny>>,
+    element_provenance: bool,
+    export_decisions: bool,
+) -> PyResult<String> {
+    let mut rf = py.detach(|| RustRevitFile::open(path)).map_err(to_py_io)?;
+    let phase = phase_argument(phase)?;
+    let run = export_run(
+        py,
+        &mut rf,
+        ifc::ExportQualityMode::Scaffold,
+        walker::WalkerLimits::default(),
+        saved_meshes,
+        phase,
+        element_provenance,
+        export_decisions,
+    )?;
+    py.detach(|| serde_json::to_string(&run.diagnostics))
+        .map_err(to_py_val)
 }
 
 /// Compiled Python submodule named `_rvt`. Sits under the

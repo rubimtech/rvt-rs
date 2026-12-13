@@ -30,6 +30,14 @@ diagnostics are the `diagnostics.json` beside the rvt-rs IFC, as Measure
 writes them, or the file `--diagnostics` names; without one, no wall is
 counted apart.
 
+A wall's `Length` rvt-rs writes where Revit's export writes none (#2069), as
+on a model whose Revit export carries no base quantities, is checked against
+the length of the wall's own `Axis` in Revit's export: rvt-rs gives a wall a
+`Length` only where its curve cut back at its joins is as long as the curve,
+and the cut-back curve is what Revit's `Axis` draws (RE-252), so the two agree
+to 1e-4 ft. One line counts the walls where they do, where they differ and
+where Revit's export draws no straight `Axis` for the wall.
+
 It prints the totals, a line per (set, quantity): how many values Revit
 writes on objects rvt-rs also writes, how many are equal, how many differ
 and how many are missing; the entities each missing quantity is on; the
@@ -53,7 +61,7 @@ import ifcopenshell
 import ifcopenshell.util.unit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from psets_vs_ifc import IFC2X3_LENGTHS, key_of  # noqa: E402
+from psets_vs_ifc import IFC2X3_LENGTHS, key_of, property_key_of  # noqa: E402
 
 # Where an IFC2X3 export writes a segment's length (#822, psets_vs_ifc's
 # IFC2X3_LENGTHS): the IFC4 base quantity of the entity rvt-rs writes it as.
@@ -68,7 +76,8 @@ IFC4_LENGTH_QUANTITY = {
 # CrossSectionArea grows with its length and is never its section's area; a
 # door's opening's Width is its vertical extent and its Height its horizontal
 # one, where IFC4 defines a wall opening's the other way (RE-244). An
-# opening is keyed by the Tag of the door filling it.
+# opening is keyed by its Tag and whether something fills it (#1161), and
+# carries the classes of what fills it, so the door's opening is still known.
 # A wall's Length, which Revit's export writes as either its curve's length or
 # that of its curve cut back at its joins, by how it draws the wall (RE-252).
 # Where the two differ, nothing in the model says which, so a missing Length
@@ -87,6 +96,11 @@ TWO_LENGTHS_TOLERANCE_M = 1e-4 * 0.3048
 # pair; a wall whose type rvt-rs picks wrong is not confirmed and stays
 # scored.
 WALL_WIDTH = ("Qto_WallBaseQuantities", "Width")
+# The quantities rvt-rs takes from a wall's saved body or its type's Width
+# (RE-388). On a wall the two exports give different types and the record
+# confirms rvt-rs's, they follow the saved state, not the export's, like Width.
+WALL_SET = "Qto_WallBaseQuantities"
+WALL_FROM_BODY = ("NetVolume", "GrossVolume", "NetSideArea", "GrossSideArea")
 
 REVIT_DEFECTS = {
     ("Qto_MemberBaseQuantities", "CrossSectionArea"): "MULLION",
@@ -273,7 +287,7 @@ def quantities(path, entities_of=None):
             if not definition.is_a("IfcPropertySet"):
                 continue
             for obj in rel.RelatedObjects:
-                key = key_of(obj)
+                key = property_key_of(obj)
                 qset = IFC4_LENGTH_QUANTITY.get(entities_of.get(key))
                 if qset is None:
                     continue
@@ -284,17 +298,20 @@ def quantities(path, entities_of=None):
                         value = None if raw is None or scale is None else float(raw) * scale
                         out.setdefault((key, qset, "Length"), ("IfcQuantityLength", value))
     for product in f.by_type("IfcObject"):
-        key = key_of(product)
+        key = property_key_of(product)
         if key:
             objects.add(key)
             entities[key] = product.is_a()
-            predefined.setdefault(key, set()).update({predefined_type(product), product.is_a()})
+            classes = predefined.setdefault(key, set())
+            classes.update({predefined_type(product), product.is_a()})
+            if product.is_a("IfcOpeningElement"):
+                classes.update(rel.RelatedBuildingElement.is_a() for rel in product.HasFillings or ())
     for rel in f.by_type("IfcRelDefinesByProperties"):
         definition = rel.RelatingPropertyDefinition
         if not definition.is_a("IfcElementQuantity") or not (definition.Name or "").startswith("Qto_"):
             continue
         for obj in rel.RelatedObjects:
-            key = key_of(obj)
+            key = property_key_of(obj)
             if not key:
                 continue
             for q in definition.Quantities or ():
@@ -348,6 +365,7 @@ def main(argv):
     missing_classes = collections.defaultdict(collections.Counter)
     differences = []
     defects = collections.Counter()
+    unwritten_openings = collections.Counter()
     beside = os.path.join(os.path.dirname(os.path.abspath(args[0])), "diagnostics.json")
     our_curves = curve_lengths(diagnostics or beside)
     confirmed = confirmed_walls(diagnostics or beside)
@@ -375,10 +393,37 @@ def main(argv):
     # In a file whose length unit is the foot, a perimeter in feet is right.
     feet_file = abs(their_length_scale - FOOT_METRES) <= 1e-9
     our_types, their_types = wall_types(args[0]), wall_types(args[1])
+    # A key that more than one object of Revit's export holds keeps one
+    # object's quantities only. A wall it splits at its storeys keeps its
+    # ElementId as each piece's Tag, and a piece's Height, areas and volumes are
+    # not the whole wall's, which is all rvt-rs writes for the element; two
+    # spaces with one Name share the key spaces are matched by, and the dict
+    # kept the last. A value on such a key is counted apart, and scored as
+    # neither equal, different nor missing (#1576). What it would have scored
+    # against the one object it holds is printed beside the count, not in the
+    # totals.
+    their_keys = collections.Counter(property_key_of(p) for p in open_ifc(args[1]).by_type("IfcObject"))
+    repeated = {key for key, n in their_keys.items() if key and n > 1}
+    apart = collections.Counter()
+    against_one = collections.defaultdict(lambda: [0, 0, 0])
     other_types = 0
+    other_types_body = 0
     unconfirmed_types = 0
     for (key, qset, name), value in sorted(theirs.items()):
         if key not in our_objects:
+            if key.startswith("opening:"):
+                unwritten_openings[(qset, name)] += 1
+            continue
+        if key in repeated:
+            apart[(qset, name)] += 1
+            held = against_one[(qset, name)]
+            mine = ours.get((key, qset, name))
+            if mine is None:
+                held[2] += 1
+            elif same(mine, value):
+                held[0] += 1
+            else:
+                held[1] += 1
             continue
         scope = REVIT_DEFECTS.get((qset, name))
         if scope is not None and scope in their_predefined.get(key, ()):
@@ -400,14 +445,18 @@ def main(argv):
             if abs(as_feet - outline) <= 1e-4 * max(abs(as_feet), abs(outline)):
                 defects[(qset, name)] += 1
                 continue
-        if (qset, name) == WALL_WIDTH:
+        if (qset, name) == WALL_WIDTH or (qset in WALL_SET and name in WALL_FROM_BODY):
             mine = ours.get((key, qset, name))
             ours_type, theirs_type = our_types.get(key), their_types.get(key)
             if mine is not None and not same(mine, value) and ours_type and theirs_type and ours_type != theirs_type:
                 if key in confirmed:
-                    other_types += 1
+                    if (qset, name) == WALL_WIDTH:
+                        other_types += 1
+                    else:
+                        other_types_body += 1
                     continue
-                unconfirmed_types += 1
+                if (qset, name) == WALL_WIDTH:
+                    unconfirmed_types += 1
         row = rows[(qset, name)]
         row[0] += 1
         mine = ours.get((key, qset, name))
@@ -421,11 +470,33 @@ def main(argv):
             differences.append((relative(mine, value), key, qset, name, mine, value))
     totals = [sum(r[i] for r in rows.values()) for i in range(4)]
     extra = collections.Counter(
-        (qset, name) for key, qset, name in ours if key in their_objects and (key, qset, name) not in theirs
+        (qset, name)
+        for key, qset, name in ours
+        if key in their_objects and key not in repeated and (key, qset, name) not in theirs
+    )
+    # The same, on a repeated key: the one object held lacks it, which says
+    # nothing about the others.
+    extra_apart = sum(
+        1 for key, qset, name in ours if key in repeated and key in their_objects and (key, qset, name) not in theirs
     )
     setting_off = collections.Counter() if their_base else extra
     if not their_base:
         extra = collections.Counter()
+    # A wall's Length rvt-rs writes where Revit's export writes none (#2069): the
+    # wall's own Axis in that export checks it, without any quantity.
+    axis_checks = collections.Counter()
+    for (key, qset, name), (_, value) in ours.items():
+        if (qset, name) != WALL_LENGTH or value is None or key not in their_objects or key in repeated:
+            continue
+        if (key, qset, name) in theirs:
+            continue
+        axis = their_axes.get(key)
+        if axis is None:
+            axis_checks["none"] += 1
+        elif abs(axis - value) <= TWO_LENGTHS_TOLERANCE_M:
+            axis_checks["equal"] += 1
+        else:
+            axis_checks["differ"] += 1
     print(
         f"Revit quantities on objects rvt-rs writes: {totals[0]}; equal: {totals[1]}; "
         f"different: {totals[2]}; missing: {totals[3]}; rvt-rs quantities Revit does not write: {sum(extra.values())}"
@@ -439,6 +510,13 @@ def main(argv):
             print(f"  {qset}.{name}: {n}")
     for (qset, name), n in sorted(defects.items()):
         print(f"Revit values known to be wrong, left out (RE-235 §5): {qset}.{name} {n}")
+    if unwritten_openings:
+        print(
+            "Revit quantities on openings rvt-rs does not write (a door or wall cut in a further host,"
+            f" a curtain wall's or cabinet's cut, #1165), not scored: {sum(unwritten_openings.values())}"
+        )
+        for (qset, name), n in sorted(unwritten_openings.items()):
+            print(f"  {qset}.{name}: {n}")
     print(
         "walls whose curve and its cut-back curve differ, either of which Revit's export may write "
         f"as their Length, counted apart (RE-252): {two_lengths}"
@@ -447,12 +525,24 @@ def main(argv):
         f"walls whose Length is rvt-rs's curve's: {curve_checks['curve']}; Revit's Axis's: {curve_checks['axis']}; "
         f"neither: {curve_checks['neither']}{'' if trust_curves else ' (none counted apart)'}"
     )
+    print(
+        "walls rvt-rs gives a Length and Revit's export does not, against the length of Revit's Axis "
+        f"(within 1e-4 ft): equal {axis_checks['equal']}; differ {axis_checks['differ']}; no Axis {axis_checks['none']}"
+    )
     print(f"walls the two exports give different types, their differing Width counted apart (RE-253): {other_types}")
+    print(f"walls the two exports give different types, their other differing wall quantities counted apart (RE-253, RE-388): {other_types_body}")
     print(f"walls the two exports give different types whose record does not confirm rvt-rs's, their Width scored (RE-253): {unconfirmed_types}")
     if our_own or their_own:
         print(f"quantities with their own unit, not scored: rvt-rs {our_own}, Revit {their_own}")
     for (qset, name), (n, equal, different, missing) in sorted(rows.items()):
         print(f"  {qset}.{name}: {n}, equal {equal}, different {different}, missing {missing}")
+    print(
+        "values on a key that more than one object of Revit's export holds, counted apart (#1576): "
+        f"{sum(apart.values())} of Revit's on {len(repeated)} such keys, and {extra_apart} of rvt-rs's with none in the object held"
+    )
+    for (qset, name), n in sorted(apart.items()):
+        equal, different, missing = against_one[(qset, name)]
+        print(f"  on a repeated key, {qset}.{name}: {n}; against the object held: equal {equal}, different {different}, missing {missing}")
     print("entities Revit writes each missing quantity on:")
     for (qset, name), classes in sorted(missing_classes.items(), key=lambda kv: -sum(kv[1].values())):
         on = ", ".join(f"{c} x{k}" for c, k in classes.most_common(4))
@@ -464,7 +554,9 @@ def main(argv):
     for (qset, name), n in sorted(extra.items()):
         print(f"  {qset}.{name}: {n}")
         keys = sorted(
-            key for key, s, q in ours if (s, q) == (qset, name) and key in their_objects and (key, s, q) not in theirs
+            key
+            for key, s, q in ours
+            if (s, q) == (qset, name) and key in their_objects and key not in repeated and (key, s, q) not in theirs
         )
         for key in keys[:10]:
             given = ", ".join(sorted(their_sets.get((key, qset), ()))) or "none"

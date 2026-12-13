@@ -19,16 +19,17 @@
       "IFCCOLOURRGB": 86,
       "IFCCOLUMN": 256,
       "IFCCOLUMNTYPE": 175,
-      "IFCDIRECTION": 1037,
+      "IFCDIRECTION": 1135,
       "IFCDOOR": 132,
       "IFCDOORTYPE": 10,
-      "IFCELEMENTQUANTITY": 932,
+      "IFCELEMENTQUANTITY": 933,
       "IFCEXTRUDEDAREASOLID": 1033,
       "IFCGEOMETRICREPRESENTATIONCONTEXT": 1,
       "IFCLOCALPLACEMENT": 1188,
       "IFCMATERIAL": 87,
       "IFCMATERIALCONSTITUENT": 6,
       "IFCMATERIALCONSTITUENTSET": 4,
+      "IFCMATERIALDEFINITIONREPRESENTATION": 86,
       "IFCMATERIALLAYER": 9,
       "IFCMATERIALLAYERSET": 8,
       "IFCMATERIALLAYERSETUSAGE": 407,
@@ -41,16 +42,16 @@
       "IFCPRESENTATIONSTYLEASSIGNMENT": 86,
       "IFCPRODUCTDEFINITIONSHAPE": 1171,
       "IFCPROJECT": 1,
-      "IFCPROPERTYSET": 6528,
-      "IFCPROPERTYSINGLEVALUE": 29102,
-      "IFCQUANTITYAREA": 211,
-      "IFCQUANTITYLENGTH": 1101,
-      "IFCQUANTITYVOLUME": 78,
+      "IFCPROPERTYSET": 6598,
+      "IFCPROPERTYSINGLEVALUE": 28589,
+      "IFCQUANTITYAREA": 1253,
+      "IFCQUANTITYLENGTH": 1446,
+      "IFCQUANTITYVOLUME": 1184,
       "IFCRECTANGLEPROFILEDEF": 754,
       "IFCRELAGGREGATES": 13,
       "IFCRELASSOCIATESMATERIAL": 412,
       "IFCRELCONTAINEDINSPATIALSTRUCTURE": 13,
-      "IFCRELDEFINESBYPROPERTIES": 7062,
+      "IFCRELDEFINESBYPROPERTIES": 7127,
       "IFCRELDEFINESBYTYPE": 315,
       "IFCRELFILLSELEMENT": 138,
       "IFCRELVOIDSELEMENT": 201,
@@ -64,6 +65,7 @@
       "IFCSPACE": 116,
       "IFCSPACETYPE": 116,
       "IFCSTYLEDITEM": 86,
+      "IFCSTYLEDREPRESENTATION": 86,
       "IFCSURFACESTYLE": 86,
       "IFCSURFACESTYLERENDERING": 86,
       "IFCTRIANGULATEDFACESET": 138,
@@ -705,7 +707,7 @@
       ]
     }
   },
-  "observation_hash_sha256": "8feebc51ff57efbe6c347f9eeff3b7ef20133a7e5c8bfc7b104e7ccda0e1ce6a",
+  "observation_hash_sha256": "25f3862ae0bc4578015ce67a354de4c7073aa54bdedefc94bd3569dc684e95e0",
   "schema_version": "1.1.0",
   "semantic_surface_covered": [
     "entity_counts",
@@ -714,14 +716,12 @@
   ],
   "unsupported_entities": [
     "revit_compound_assemblies_and_walltype_widths",
-    "opening_index_to_ifc_openingelement_host_join",
     "schema_field_wall_instances",
     "partial_revit_element_parameters"
   ],
   "warnings": [
-    "Unmapped Revit unit identifiers were preserved in diagnostics: autodesk.unit.unit:amperes-1.0.0, autodesk.unit.unit:britishThermalUnits-1.0.1, autodesk.unit.unit:britishThermalUnitsPerDegreeFahrenheit-1.0.1, autodesk.unit.unit:britishThermalUnitsPerHour-1.0.1, autodesk.unit.unit:britishThermalUnitsPerHourCubicFoot-1.0.1, autodesk.unit.unit:britishThermalUnitsPerHourFootDegreeFahrenheit-1.0.1, autodesk.unit.unit:britishThermalUnitsPerHourSquareFoot-1.0.1, autodesk.unit.unit:britishThermalUnitsPerHourSquareFootDegreeFahrenheit-1.0.1",
-    "15 building storey name(s) came from partition Level records; 970 building element(s) reached their storey through the Level ElementId their own element record names (#219, RE-27; the base constraint where it names two, RE-59), the rest through a measured elevation match."
+    "15 building storey name(s) came from partition Level records; all 970 element(s) reached their storey through the Level ElementId their own element record names (#219, RE-27; the base constraint where it names two, RE-59)."
   ],
   "witness_id": "rvt-rs",
-  "witness_version": "0.10.0"
+  "witness_version": "0.29.0"
 }

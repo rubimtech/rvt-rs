@@ -54,7 +54,9 @@ struct Cli {
     #[arg(long = "all-classes")]
     all_classes: bool,
 
-    /// Extract the PNG preview thumbnail to this path (single file only).
+    /// Extract the PNG preview thumbnail to this path (single file only). A
+    /// preview whose stream is cut short has no IEND chunk, is not a whole PNG
+    /// and is not written (`rvt-dump --raw` writes the stream as it is).
     #[arg(long = "extract-preview")]
     extract_preview: Option<PathBuf>,
 
@@ -64,6 +66,14 @@ struct Cli {
     /// sharing output publicly.
     #[arg(long)]
     redact: bool,
+
+    /// Also read and print the project's site (RE-505): its latitude and longitude, and where its internal
+    /// coordinates sit in its shared ones. One file only, with text or JSON output. Off by default: a real project's
+    /// site gives its building's address away, and reading it is a pass over the file's records (on Measure's 101
+    /// models it added a median 71 ms, and up to about 4 s on the largest). With `--redact`, the site is replaced by
+    /// its marker.
+    #[arg(long)]
+    site: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +110,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if cli.extract_preview.is_some() {
         anyhow::bail!("--extract-preview needs exactly one file");
     }
+    if cli.site {
+        anyhow::bail!(
+            "--site reads one file's site: give exactly one file, with text or JSON output"
+        );
+    }
     let files = collect_files(&cli.paths, !cli.no_recurse)?;
     if files.is_empty() {
         anyhow::bail!("no .rvt / .rfa / .rte / .rft files found");
@@ -132,6 +147,16 @@ struct Report<'a> {
     /// Worksharing, save history and document identity
     /// (`rvt::metadata::FileMetadata`).
     document: Option<&'a FileMetadata>,
+    /// A family's types and type parameters from its `PartAtom` type table
+    /// (`rvt::part_atom::PartAtom::family_types`); absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family_types: Option<Vec<rvt::part_atom::FamilyType>>,
+    /// A project's active site (`RevitFile::site_location`, RE-505), only with `--site`: its latitude and longitude
+    /// and where its internal coordinates sit in its shared ones. Absent without `--site` or when the file holds none
+    /// this reads; with `--redact`, the marker `<redacted: site location>`, since a real project's site gives its
+    /// address away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<serde_json::Value>,
 }
 
 fn report_one(cli: &Cli, format: Format) -> anyhow::Result<()> {
@@ -151,14 +176,35 @@ fn report_one(cli: &Cli, format: Format) -> anyhow::Result<()> {
 
     if let Some(preview_path) = &cli.extract_preview {
         let png = rf.preview_png()?;
+        // The library returns what is there when the stream is cut short; a
+        // file named .png that a viewer cannot open is not what was asked for.
+        if !ends_with_iend(&png) {
+            anyhow::bail!(
+                "the preview in {} is cut short: its stream ends before the PNG's IEND chunk, so it is not a whole PNG and nothing was written (rvt-dump --raw writes the stream as it is)",
+                cli.paths[0].display()
+            );
+        }
         std::fs::write(preview_path, &png)?;
         eprintln!("preview PNG written to {}", preview_path.display());
     }
 
+    let site = if cli.site { rf.site_location() } else { None };
+    let site_json = match (&site, cli.redact) {
+        (None, _) => None,
+        (Some(_), true) => Some(serde_json::Value::String(REDACTED_SITE.to_string())),
+        (Some(site), false) => Some(serde_json::to_value(site)?),
+    };
+    let family_types = summary
+        .partatom
+        .as_ref()
+        .and_then(|atom| atom.family_types().ok())
+        .filter(|types| !types.is_empty());
     if format == Format::Json {
         let report = Report {
             summary: &summary,
             document: document.as_ref(),
+            family_types,
+            site: site_json,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -167,7 +213,14 @@ fn report_one(cli: &Cli, format: Format) -> anyhow::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    print_text(&name, &summary, document.as_ref(), cli.show_classes);
+    print_text(
+        &name,
+        &summary,
+        document.as_ref(),
+        family_types.as_deref(),
+        cli.show_classes,
+    );
+    print_site(site.as_ref(), cli.redact);
     if cli.all_classes {
         let names = rf.class_names()?;
         println!("\n=== all class names ({}) ===", names.len());
@@ -176,6 +229,30 @@ fn report_one(cli: &Cli, format: Format) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+const REDACTED_SITE: &str = "<redacted: site location>";
+
+fn print_site(site: Option<&rvt::site::SiteLocation>, redact: bool) {
+    let Some(site) = site else {
+        return;
+    };
+    println!("\n=== site ===");
+    if redact {
+        println!("{REDACTED_SITE}");
+        return;
+    }
+    println!("name:      {}", site.name.as_deref().unwrap_or("-"));
+    println!("latitude:  {:.6}°", site.latitude_degrees);
+    println!("longitude: {:.6}°", site.longitude_degrees);
+    let [east, north, elevation] = site.internal_origin_in_shared_feet;
+    println!(
+        "internal origin in shared coordinates: {east:.4} ft east, {north:.4} ft north, elevation {elevation:.4} ft"
+    );
+    println!(
+        "internal x axis: turned {:.6}° from the shared x axis",
+        site.internal_x_axis_turn_degrees
+    );
 }
 
 fn redact_summary(s: &mut rvt::reader::Summary) {
@@ -188,6 +265,7 @@ fn print_text(
     name: &str,
     s: &rvt::reader::Summary,
     doc: Option<&FileMetadata>,
+    family_types: Option<&[rvt::part_atom::FamilyType]>,
     show_classes: bool,
 ) {
     println!("Revit file · {name}");
@@ -271,6 +349,12 @@ fn print_text(
                 println!("    - {} ({})", t.label, t.term);
             }
         }
+        if let Some(types) = family_types {
+            println!("  types:     {}", types.len());
+            for t in types {
+                println!("    - {} ({} type parameters)", t.name, t.parameters.len());
+            }
+        }
     }
 
     println!("\nSchema ·");
@@ -304,6 +388,13 @@ fn has_revit_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| REVIT_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Whether `png` ends with a PNG's IEND chunk: a zero length, `IEND` and its
+/// four CRC bytes. `RevitFile::preview_png` trims after that chunk when the
+/// stream has one and otherwise returns everything from the PNG magic on.
+fn ends_with_iend(png: &[u8]) -> bool {
+    png.len() >= 12 && png[png.len() - 12..png.len() - 4] == *b"\0\0\0\0IEND"
 }
 
 /// Explicit file arguments are kept whatever their extension (so a
@@ -567,15 +658,6 @@ const CSV_COLUMNS: [&str; 19] = [
     "properties",
 ];
 
-/// RFC 4180 field: quoted when it holds a comma, quote, or line break.
-fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
-}
-
 fn print_csv(rows: &[Row]) {
     println!("{}", CSV_COLUMNS.join(","));
     for r in rows {
@@ -613,7 +695,7 @@ fn print_csv(rows: &[Row]) {
             flag(m.and_then(|m| m.single_user_cloud_model)),
             properties,
         ];
-        let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
+        let line: Vec<String> = fields.iter().map(|f| rvt::cli::csv_text(f)).collect();
         println!("{}", line.join(","));
     }
 }

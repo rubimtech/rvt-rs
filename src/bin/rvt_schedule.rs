@@ -2,14 +2,16 @@
 //! ready for Excel, Google Sheets or LibreOffice.
 //!
 //! Runs the document exporter and writes one row per decoded element (or
-//! per room) with the columns documented in `rvt::ifc::schedule_csv`. Only
-//! decoded values are written; unknowns are empty cells.
+//! per room) with the columns documented in `rvt::ifc::schedule_csv`. The
+//! rows are the elements the IFC export writes, each on the storey the export
+//! puts it on. Only decoded values are written; unknowns are empty cells.
 //!
 //! ```bash
 //! rvt-schedule model.rvt                       # writes model.elements.csv
 //! rvt-schedule model.rvt --schedule rooms      # writes model.rooms.csv
 //! rvt-schedule model.rvt --metric --excel -o schedule.csv
 //! rvt-schedule model.rvt -o -                  # CSV to stdout
+//! rvt-schedule model.rvt --phase "Existing"    # the schedule of another phase
 //! ```
 
 use clap::{Parser, ValueEnum};
@@ -29,7 +31,8 @@ use std::process::ExitCode;
         rvt-schedule model.rvt                     writes model.elements.csv next to the input\n  \
         rvt-schedule model.rvt --schedule rooms    writes model.rooms.csv\n  \
         rvt-schedule model.rvt --metric --excel -o schedule.csv\n  \
-        rvt-schedule model.rvt -o -                CSV to stdout"
+        rvt-schedule model.rvt -o -                CSV to stdout\n  \
+        rvt-schedule model.rvt --phase \"Existing\"  the schedule of that phase, not the last"
 )]
 struct Cli {
     /// Revit file (.rvt / .rfa / .rte / .rft).
@@ -53,12 +56,22 @@ struct Cli {
     /// non-ASCII names correctly.
     #[arg(long)]
     excel: bool,
+
+    /// Schedule this phase, by its name (exactly) or its ElementId, instead of
+    /// the project's last, as `rvt-ifc --phase` does: an element that does
+    /// not exist in it, and a room whose own phase is not it, are left out.
+    /// Without it, a project whose last phase holds no room schedules the
+    /// rooms of the latest phase that holds any, and says so; naming the
+    /// last phase schedules none. An unknown phase is an error that lists
+    /// the file's phases.
+    #[arg(long, value_name = "NAME|ID")]
+    phase: Option<String>,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// Every decoded building element: type, level, material, placement,
-    /// size, host.
+    /// Every building element the IFC export writes, on the storey it
+    /// puts it on: type, level, material, placement, size, host.
     Elements,
     /// Every room: number, name, level.
     Rooms,
@@ -94,9 +107,22 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     // Open errors from the library already name the file.
     let mut rf = RevitFile::open(&cli.input).map_err(|e| e.to_string())?;
+    if let Some(phase) = &cli.phase {
+        rf.set_export_phase(phase).map_err(|e| e.to_string())?;
+    }
     let model = RvtDocExporter
         .export(&mut rf)
         .map_err(|e| format!("export {}: {e}", cli.input.display()))?;
+    // #1359: where no phase is named and the last holds no room, the rooms
+    // are those of the latest phase that holds any.
+    if let Some(fallback) = rf.room_phase_fallback() {
+        let phase = fallback
+            .name
+            .unwrap_or_else(|| format!("ElementId {}", fallback.id));
+        eprintln!(
+            "rvt-schedule: the project's last phase holds no room, so the rooms of {phase:?}, the latest phase that holds any, are scheduled; --phase NAME|ID chooses the phase exactly (naming the last writes no room)"
+        );
+    }
     let options = CsvOptions {
         unit: if cli.metric {
             LengthUnit::Metres
@@ -121,7 +147,7 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("write stdout: {e}"))?;
         return Ok(());
     }
-    if output == cli.input {
+    if rvt::cli::same_file(&output, &cli.input) {
         return Err(format!(
             "refusing to overwrite the input {}; pass -o <path>",
             cli.input.display()

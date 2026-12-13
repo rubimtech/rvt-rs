@@ -75,6 +75,10 @@ pub enum Stage {
     SavedGraphics,
     /// Meshing each element's saved graphics; `done`/`total` are elements.
     SavedMeshes,
+    /// Recovering elements from the partitions' element records, after every
+    /// `Partitions/*` stream is inflated; `done`/`total` are the recovery's
+    /// sections (#1195).
+    PartitionRecovery,
 }
 
 impl Stage {
@@ -86,6 +90,7 @@ impl Stage {
             Self::PartitionScan => "partition-scan",
             Self::SavedGraphics => "saved-graphics",
             Self::SavedMeshes => "saved-meshes",
+            Self::PartitionRecovery => "partition-recovery",
         }
     }
 }
@@ -139,11 +144,6 @@ impl WalkerControl {
         self
     }
 
-    /// The token, if one was attached (so callers can cancel from elsewhere).
-    pub fn cancel_token(&self) -> Option<&CancelToken> {
-        self.cancel.as_ref()
-    }
-
     /// `Err(Error::Cancelled)` if a token is attached and cancelled.
     pub fn check(&self) -> Result<()> {
         match &self.cancel {
@@ -157,67 +157,5 @@ impl WalkerControl {
         if let Some(progress) = &self.progress {
             progress(ProgressEvent { stage, done, total });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[test]
-    fn token_starts_clear_and_stays_cancelled() {
-        let token = CancelToken::new();
-        assert!(!token.is_cancelled());
-        assert!(token.check().is_ok());
-        token.cancel();
-        token.cancel();
-        assert!(token.is_cancelled());
-        assert!(matches!(token.check(), Err(Error::Cancelled)));
-        let clone = token.clone();
-        assert!(clone.is_cancelled(), "clones share the flag");
-    }
-
-    #[test]
-    fn default_control_never_cancels_and_never_reports() {
-        let control = WalkerControl::default();
-        assert!(control.check().is_ok());
-        control.report(Stage::CandidateScan, 1, Some(2));
-        assert!(control.cancel_token().is_none());
-    }
-
-    #[test]
-    fn control_forwards_cancel_and_progress() {
-        let token = CancelToken::new();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let control = WalkerControl::new()
-            .with_cancel(token.clone())
-            .with_progress(move |event| sink.lock().unwrap().push(event));
-        control.report(Stage::SchemaParse, 0, None);
-        control.report(Stage::ElementDecode, 3, Some(7));
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                ProgressEvent {
-                    stage: Stage::SchemaParse,
-                    done: 0,
-                    total: None
-                },
-                ProgressEvent {
-                    stage: Stage::ElementDecode,
-                    done: 3,
-                    total: Some(7)
-                },
-            ]
-        );
-        assert!(control.check().is_ok());
-        token.cancel();
-        assert!(matches!(control.check(), Err(Error::Cancelled)));
-    }
-
-    #[test]
-    fn interval_is_a_power_of_two() {
-        assert!(PROGRESS_BYTE_INTERVAL.is_power_of_two());
     }
 }

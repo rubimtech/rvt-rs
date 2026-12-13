@@ -361,6 +361,15 @@ header .export-hint[hidden] {
 .tree-node.tree-category {
   font-weight: var(--sx-fw-semibold);
 }
+/* The row at the end of a group that builds its next rows (#1887): an action, so its label reads as one. */
+.tree-node.tree-more {
+  font-weight: var(--sx-fw-regular);
+  color: var(--sx-color-dimmed);
+}
+.tree-node.tree-more .tree-label {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 /* Rows open and close from a chevron, drawn as the diagnostics disclosure's. */
 .tree-caret {
   display: inline-flex;
@@ -427,7 +436,8 @@ header .export-hint[hidden] {
 
 /* ---- Categories: checkbox rows ------------------------------------------ */
 
-.category-toggle {
+.category-toggle,
+.option-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -439,7 +449,8 @@ header .export-hint[hidden] {
   cursor: pointer;
   transition: background-color var(--sx-duration-fast) var(--sx-ease-standard);
 }
-.category-toggle:hover {
+.category-toggle:hover,
+.option-toggle:hover {
   background: var(--sx-color-selected-hover);
 }
 .category-toggle .tree-count {
@@ -450,10 +461,12 @@ header .export-hint[hidden] {
   font-size: var(--sx-fs-xs);
   color: var(--sx-color-dimmed);
 }
-.category-toggle:focus-within {
+.category-toggle:focus-within,
+.option-toggle:focus-within {
   background: var(--sx-color-selected);
 }
-.category-toggle input {
+.category-toggle input,
+.option-toggle input {
   appearance: none;
   display: inline-grid;
   place-items: center;
@@ -469,17 +482,57 @@ header .export-hint[hidden] {
     background-color var(--sx-duration-fast),
     border-color var(--sx-duration-fast);
 }
-.category-toggle input:checked {
+.category-toggle input:checked,
+.option-toggle input:checked {
   background: var(--sx-color-primary);
   border-color: var(--sx-color-primary);
 }
-.category-toggle input:checked::after {
+.option-toggle input:disabled {
+  background: var(--sx-color-disabled);
+  border-color: transparent;
+  cursor: not-allowed;
+}
+.category-toggle input:checked::after,
+.option-toggle input:checked::after {
   content: '';
   width: 8px;
   height: 5px;
   border: solid #fff;
   border-width: 0 0 2px 2px;
   transform: translateY(-1px) rotate(-45deg);
+}
+
+/* A panel option: a checkbox row with a line of help under it. */
+.option-toggle {
+  margin-top: var(--sx-space-xs);
+}
+.option-hint {
+  margin: 0 0 4px;
+  padding: 0 8px;
+  font-size: var(--sx-fs-xs);
+  line-height: var(--sx-lh-xs);
+  color: var(--sx-color-dimmed);
+}
+.option-toggle.hidden,
+.option-hint.hidden {
+  display: none;
+}
+/* The export phase: a labelled select in the same panel. */
+.option-toggle select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--sx-fs-xs);
+  color: inherit;
+  background: var(--sx-color-surface);
+  border: 1px solid var(--sx-color-border-strong);
+  border-radius: var(--sx-radius-md);
+  cursor: pointer;
+}
+.option-toggle select:disabled {
+  background: var(--sx-color-disabled);
+  cursor: not-allowed;
 }
 
 /* ---- Viewport ------------------------------------------------------------ */
@@ -861,7 +914,9 @@ header .export-hint[hidden] {
   line-height: var(--sx-lh-sm);
   color: var(--sx-color-text);
 }
-/* An indeterminate progress bar: blue on the muted track. */
+/* A progress bar: blue on the muted track. It sweeps (indeterminate) until the
+   decoder reports a stage with a count; then `is-determinate` fills it to
+   --load-fraction (0 to 1). */
 .sweep-rail {
   position: relative;
   height: 8px;
@@ -878,8 +933,28 @@ header .export-hint[hidden] {
   border-radius: inherit;
   animation: viewer-sweep 1.4s var(--sx-ease-standard) infinite;
 }
+.sweep-rail.is-determinate::after {
+  width: calc(var(--load-fraction, 0) * 100%);
+  animation: none;
+  transition: width var(--sx-duration-base) var(--sx-ease-out);
+}
 .load-card .sweep-rail {
   margin: var(--sx-space-sm) 0 var(--sx-space-xs);
+}
+#load-warning {
+  margin-top: var(--sx-space-xs);
+  padding: var(--sx-space-2) var(--sx-space-sm);
+  font-size: var(--sx-fs-xs);
+  line-height: var(--sx-lh-xs);
+  color: var(--sx-color-text);
+  /* The alert's tone tint over an opaque surface, as the scaffold note's. */
+  background:
+    linear-gradient(var(--sx-color-warning-light), var(--sx-color-warning-light)),
+    var(--sx-color-surface);
+  border-radius: var(--sx-radius-md);
+}
+#load-warning.hidden {
+  display: none;
 }
 #load-metrics {
   display: flex;
@@ -910,6 +985,21 @@ header .export-hint[hidden] {
 }
 #scaffold-note.hidden {
   display: none;
+}
+/* A failure to open sits above the empty state it leaves behind (the
+   dropzone is z-index 10), which Dismiss then uncovers. */
+#scaffold-note.is-failure {
+  z-index: 11;
+}
+/* A failure is red, as its toast is; the note's amber is for a file that opened
+   with nothing to draw. */
+#scaffold-note.is-failure .note-card {
+  background:
+    linear-gradient(var(--sx-color-danger-light), var(--sx-color-danger-light)),
+    var(--sx-color-surface);
+}
+#scaffold-note.is-failure .note-title {
+  color: var(--sx-color-danger);
 }
 .note-card {
   width: min(460px, 86%);
@@ -1095,6 +1185,23 @@ header .export-hint[hidden] {
 }
 .status-row:last-child {
   border-bottom: 0;
+}
+/* The retry under the Mode row when a resource limit kept streams from being read. */
+.status-action {
+  padding: 7px 10px 9px;
+  font-size: var(--sx-fs-xs);
+  line-height: var(--sx-lh-xs);
+  border-bottom: 1px solid var(--sx-color-border-subtle);
+  animation: viewer-enter var(--sx-duration-base) var(--sx-ease-out) both;
+  animation-delay: calc(var(--row-i, 0) * 22ms);
+}
+.status-action p {
+  margin: 0;
+  color: var(--sx-color-dimmed);
+  overflow-wrap: anywhere;
+}
+.status-action .side-btn {
+  margin: 8px 0 0;
 }
 .status-label {
   font-weight: var(--sx-fw-semibold);
@@ -1308,6 +1415,47 @@ header .export-hint[hidden] {
   font-size: var(--sx-fs-xs);
   line-height: var(--sx-lh-xs);
   color: var(--sx-color-text);
+}
+/* Saved parameters (#35): the state they are in, and one band per level. */
+.info-parameters-state {
+  font-size: var(--sx-fs-xs);
+  line-height: var(--sx-lh-xs);
+  color: var(--sx-color-dimmed);
+}
+.info-parameters-state + .side-btn {
+  margin-top: 8px;
+}
+.info-parameters-section + .info-parameters-section {
+  margin-top: 8px;
+}
+.info-parameters-subtitle,
+.info-parameters-summary {
+  padding: 4px 0;
+  font-size: var(--sx-fs-xs);
+  font-weight: var(--sx-fw-medium);
+  color: var(--sx-color-text);
+}
+.info-group-parameters .info-row .k {
+  overflow-wrap: anywhere;
+}
+/* A parameter's name, and under it where it is defined, in words. */
+.info-parameter-name,
+.info-parameter-kind {
+  display: block;
+}
+.info-parameter-kind {
+  color: var(--sx-color-dimmed);
+  font-size: var(--sx-fs-xs);
+}
+.info-parameters-reason {
+  padding-top: 4px;
+}
+.info-parameters-body:focus {
+  outline: none;
+}
+.info-parameters-body:focus-visible {
+  outline: 2px solid var(--sx-color-primary);
+  outline-offset: 2px;
 }
 .info-details > summary {
   list-style: none;

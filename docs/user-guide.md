@@ -52,7 +52,9 @@ the hosted or self-hosted static viewer; see
    `Revit_IFC5_Einhoven.rvt` (2023, 913 KB, opens in about half a second) and
    `2024_Core_Interior.rvt` (2024, 33.7 MB, about 3 seconds to decode —
    measured on the deployed site, about 7 seconds including the download).
-   Everything below them is a 20 KB synthetic that decodes to a scaffold only.
+   The four entries below them are 20 KB synthetics that decode to a scaffold
+   only; so do the two RAC Basic Sample Family files after them (about 1 MB
+   each), and the last two are reference IFC files to download, not open.
 3. Read the File status panel and export-quality label before exporting anything.
 4. Use Diagnostics details or Download diagnostics when the status panel reports
    warnings, partial decode, unsupported model layout, or scaffold-only export.
@@ -77,20 +79,23 @@ takes all 360 walls to an exact match against Revit's own
 export in world coordinates, and every column is the record prism minus
 the walls that cut it, exact on 256 of 256 (#215 / #238 / #239, RE-26 and
 RE-29). Rooms come out as 116 `IFCSPACE` carrying their real Revit name,
-number and storey, with a body that is the record's bounding box — exactly
-the reference export's plan envelope and floor-to-ceiling extent on all
-116 (#90, RE-29). Those elements land on the Revit Level their own element
+number and storey, with a body that is the outline of the solid Revit
+stores for the room wherever that solid closes, within 0.1% of Revit's own
+area and 0.01 ft of its outline on all 116 (RE-101; before it, the record's
+bounding box, #90, RE-29). Those elements land on the Revit Level their own element
 record names, or their base constraint where it names two, so all 970
 exported elements on Core Interior are contained in the storey Revit's own
 export gives them (#219, RE-27, RE-59). An element whose record names no
 Level is contained in the building rather than filed under an arbitrary
 storey. Every wall also joins to its
-`IfcWallType` exactly, 360 of 360, though that join is library-side today
-and is not yet written onto the exported wall (#88, RE-28). Still blocked
-(RE-19 / RE-20 negative on magnetar corpora): schema-field Walls, typed
-Door/Window host binding, room boundary polygons — RE-29 measured that
-negative, a room record carries no sketch — door and window bodies, the
-profile of the 20 rotated shading plates. Compound layers are read from
+`IfcWallType` exactly, 360 of 360 (#88, RE-28), and the export writes
+that join: every element it names `Family:Type` and whose Revit type it
+reads is typed by one IFC type object per Revit type (RE-110). Still blocked (RE-19 negative on magnetar
+corpora): schema-field Walls. Typed door and window host binding and room
+outlines (RE-101) have since been read, the 20 rotated shading plates match
+Revit's outline within 0.01 ft (RE-95), and from Revit 2023 doors and
+windows are drawn from Revit's saved meshes by default, where the mesh
+decodes whole. Compound layers are read from
 each type's own data (RE-53) and written as layer sets with their
 material names (RE-58); the reference export is a `ReferenceView_V1.2`
 file with no `IfcMaterialLayerSet` in it, so they are scored against the
@@ -109,7 +114,9 @@ second line, so "Basic Wall:8" Interior Partition 3 Hour:20796" reads as
 opens to its panels and mullions, and a stair to its flights. Doors and
 windows are listed in their own category; the info panel names the wall
 that hosts them. Selecting a category lights up its elements. Picking an
-element in the 3-D view opens its category and scrolls to it. The arrow
+element in the 3-D view opens its category and scrolls to it. An element of
+separate loops, such as a ceiling, is one row: picking any of its loops
+selects it, and its highlight and its zoom cover all of them. The arrow
 keys move through the tree: Right opens a row, Left closes it or moves to
 its parent, and Home and End go to the first and last rows.
 
@@ -121,9 +128,14 @@ Escape clears the filter.
 
 Selecting an element fills the info panel with typed rows rather than raw
 record fields: name, IFC type and predefined type, ElementId, Revit's own
-GlobalId where the file yields it (RE-48), the storey it sits
+GlobalId where the file yields it (RE-48), the storey the IFC export puts it
 on (clickable — it selects that storey in the tree), placement and extents
-in feet, and each property set as labelled rows carrying their units. Host
+in feet (none for an element of separate loops, whose body is several items),
+and each property set as labelled rows carrying their units, then the element's
+saved parameters (instance, then type) as read from the file when you select it:
+named ones with their value and unit, built-in ones by their id, behind a fold,
+because the file stores no name for them. The panel says when a release's
+parameters are not read, when an element has none and when a read failed. Host
 and hosted rows let you jump from a door or window to its wall and back.
 The schedule groups the elements by IFC type with a count per type, and each
 row toggles a tint over every mesh of that type in the 3-D scene. Where a
@@ -203,24 +215,38 @@ user name everywhere it appears (Revit names a local copy
 
 ## Get A Schedule Into Excel
 
-`rvt-schedule` writes the decoded elements, or the rooms, as a CSV file that
-Excel, Google Sheets and LibreOffice open directly:
+`rvt-schedule` writes the elements the IFC export writes, or the rooms, as a
+CSV file that Excel, Google Sheets and LibreOffice open directly:
 
 ```bash
 rvt-schedule model.rvt                          # model.elements.csv next to the model
-rvt-schedule model.rvt --schedule rooms         # model.rooms.csv: number, name, level, area
+rvt-schedule model.rvt --schedule rooms         # model.rooms.csv: number, name, level, area, kind
 rvt-schedule model.rvt --metric --excel         # metres, and a BOM so Excel reads non-ASCII names
 rvt-schedule model.rvt -o -                     # print the CSV instead of writing a file
+rvt-schedule model.rvt --phase "Existing"       # another phase than the project's last (a name or an ElementId)
 ```
 
-The element schedule has one row per decoded building element: Revit
-ElementId, IFC type, level and its elevation, material, placement, body
+The element schedule has one row per building element the IFC export writes:
+Revit ElementId, IFC type, level and its elevation, material, placement, body
 size, the host wall of each door and window, and where the body came from
 (`body_source`, `profile_resolved`). A value rvt-rs did not decode is an
-empty cell, never a guess. The room schedule gives a room's plan area
-where its outline was read from the solid Revit stores for it (RE-101); a
+empty cell, never a guess. The rows and the level column are the export's own
+decision, the same the IFC file and the MCP server give: a further piece of
+an element of separate loops, which the export writes as an item of its
+owner's body, has no row; a part of a stair (a run, landing or stringer) or
+of a curtain wall (a member) is on the storey of its whole, an element in a
+room on the storey of the room, and an opening on the storey of the door,
+window or wall it is cut from. An element the export puts in the building
+only, with no storey, has empty level cells. A ceiling of separate loops is
+one row, with empty size cells, where it used to have a row for each loop
+(47 fewer rows on each BIM4LCA office file): its body is several items, which
+one width, depth and height cannot state. The room schedule gives a room's
+plan area where its outline was read from the solid Revit stores for it
+(RE-101), and an Area's where its boundary lines gave it a region (RE-317); a
 room that keeps its bounding box has an empty area, since the area of a box
-is not the area of a room.
+is not the area of a room. The room schedule lists every `IfcSpace` the export
+writes, Areas, Revit Spaces and family instances written as spaces among the
+rooms, and its last column, `space_kind`, says which each is.
 
 The columns, in order. Lengths are in feet; with `--metric` they are in
 metres and `_ft` in a column's name becomes `_m`. A later release may add
@@ -234,14 +260,14 @@ calling it a breaking change.
 | `ifc_type` | The IFC entity it is exported as, as the STEP file spells it, such as `IFCWALL` |
 | `predefined_type` | The IFC predefined type, where one is set |
 | `name` | The element's name |
-| `level` | The name of its level |
+| `level` | The name of the storey the IFC export puts the element on: its own, or that of its room, its whole (the stair or curtain wall a part belongs to) or its host (for an opening); empty where the export puts it in the building only, or where no storey is reached through its room, whole or host |
 | `level_elevation_ft` | That level's elevation |
 | `material` | Its material's name; for a layered wall, floor, roof or ceiling, the name of its layer set (its `Family:Type`); for a family instance of several materials, their names separated by `; ` |
 | `x_ft` | Placement, x |
 | `y_ft` | Placement, y |
 | `z_ft` | Placement, z |
-| `rotation_deg` | Its rotation in plan, in degrees |
-| `width_ft` | Width of a body written as a plain extrusion of a rectangle; empty for every other body, placed extrusions such as stair runs, sloped beams and turned boxes included |
+| `rotation_deg` | Its rotation in plan, in degrees. A door or window set in a plain wall carries the turn of Revit's own placement (0, 90, 180 or -90; empty at 0), so its `width_ft` is along its own X, the door's width (RE-347) |
+| `width_ft` | Width of a body written as a plain extrusion of a rectangle; empty for every other body, placed extrusions such as stair runs, sloped beams and turned boxes included, and for an element whose body holds several items (an element of separate loops, with the pieces the export folds into it) |
 | `depth_ft` | Depth of the same rectangle |
 | `height_ft` | Height of a body written as a plain extrusion; empty otherwise |
 | `host_revit_element_id` | The ElementId of a door's or window's host |
@@ -258,11 +284,14 @@ calling it a breaking change.
 | `level_elevation_ft` | That level's elevation |
 | `area_ft2` | Plan area, where the room's outline was read |
 | `body_source` | Where the room's solid came from |
+| `space_kind` | What the space is: `room`, `area` (a Revit Area), `mep_space` (a Revit Space) or `family_instance` (any other element that its "Export to IFC As" writes as a space, a family instance or a mass in the files measured); the same as `RvtElementRecordGeometry.SpaceKind` in the IFC. Filter on this, not on how the area was read. `mep_space` is the kind of a Revit Space (MEP), which rvt-rs does not read from a file's partition records, so none is written today; that says what rvt-rs writes, not what the files hold |
 
-What the schedules contain is exactly what rvt-rs decodes, so check
-`rvt-inspect model.rvt` first: Revit 2024 project files with element
-records give walls, doors, windows, columns, slabs and rooms; other files
-give few or no rows. The browser viewer has the same two schedules as
+What the schedules contain is what rvt-rs decodes and the IFC export writes,
+so check `rvt-inspect model.rvt` first: project files whose element records
+decode (Revit 2023 to 2025, and experimentally 2011 to 2022, 2026 and 2027)
+give the elements those records type, such as walls, doors, windows,
+columns, slabs and, where they are read, rooms; other files give few or no
+rows. The browser viewer has the same two schedules as
 **Download element schedule (CSV)** and **Download room schedule (CSV)**
 under Schedule, built in the tab like every other export.
 
@@ -282,7 +311,7 @@ streams after write, and preserves unpatched streams. The real-file target
 `tests/cfb_roundtrip_delta.rs` checks identity, grow, shrink and multi-stream
 patches, and GUID and history preservation, on the Autodesk families and the
 project corpus (`RVT_SAMPLES_DIR` / `RVT_PROJECT_CORPUS_DIR`); CI's Writer patch
-corpus job runs it on every pull request.
+corpus job runs it on every pull request that changes more than prose.
 
 A patched stream is written as one complete gzip member, with the CRC32 and
 size trailer Revit's own streams carry, behind the 8-byte prefix for
@@ -295,7 +324,7 @@ patches both streams of every Autodesk family through the built `rvt-write`
 and checks that each either reads back the same or is refused.
 
 ```bash
-rvt-write model.rvt --patches patches.json -o patched.rvt
+rvt-write --src model.rvt --dst patched.rvt --patches patches.json
 ```
 
 ## Export IFC
@@ -325,17 +354,44 @@ Export modes:
 If strict mode fails, read the diagnostics JSON. The failure may mean the file is
 valid Revit but outside the current rvt-rs support profile.
 
+### The phase an export shows
+
+Revit's IFC export shows one phase of the project, the last unless the export
+setup names another, and leaves out what does not exist in it: an element
+created after it or demolished in it or before it, and a room whose own phase
+is not it. `rvt-ifc` does the same, and counts what it leaves out in the
+diagnostics (`element_record_not_in_export_phase`, `room_not_in_export_phase`).
+`--phase` names another phase, exactly as the project spells it or by its
+ElementId:
+
+```bash
+rvt-ifc model.rvt -o model.ifc --phase "Working Drawings"
+```
+
+A phase the file does not list is an error that lists the ones it does. A
+phase you name is exact, the last included. Without `--phase`, a project whose
+last phase holds no room (Autodesk's `rac_basic_sample_project` has its 14
+rooms in Working Drawings and none in Learning Content, its last) writes the
+rooms of the latest phase that holds any, so that its rooms are not lost;
+`rvt-ifc`, `rvt-gltf`, `rvt-schedule` and `rvt-sheet` print a line saying so, the
+diagnostics' `room_phase_fallback` names the phase and counts the rooms, and the
+Python bindings raise a `RuntimeWarning`. Every other element is still of the last phase. A room whose
+phase is unset or unread is written whatever the phase, and so is an Area or an
+MEP space, which Revit's export does not check against a phase either. The
+Python bindings and the viewer export the default phase.
+
 ### Large models
 
 rvt-rs caps what it reads so that a hostile file cannot exhaust memory: 2 GiB
-for the file, 256 MiB for one stream, 256 MiB for one inflated member and 1 GiB
-inflated per stream. Large client models can keep most of their elements in
+for the file, 256 MiB for one stream, 256 MiB for one inflated member and, per
+stream, 16 times its stored size inflated, at least 1 GiB and at most 4 GiB (1
+GiB in a 32-bit build and in the browser viewer). Large client models can keep most of their elements in
 one partition stream of 400 MiB to 1 GiB. When a limit stops a stream,
 `rvt-ifc` names it, writes no IFC and exits with status 3:
 
 ```text
 rvt-ifc: 1 stream(s) not read whole, so the export is missing what they hold:
-  stream Partitions/189 (422248448 bytes stored) is larger than the stream limit of 268435456 bytes, so what it holds is missing
+  stream "Partitions/189" (422248448 bytes stored) is larger than the stream limit of 268435456 bytes, so what it holds is missing
 ```
 
 Re-run with `--large-model` (streams up to 2 GiB, 8 GiB inflated), or set
@@ -344,8 +400,14 @@ partition is 1 GiB stored needs several GB of memory. `--allow-partial` writes
 the incomplete IFC anyway; the diagnostics list the streams it lacks
 (`stream_not_read_resource_limit`). `rvt-gltf` takes the same flags. In Python,
 open the file with `max_stream_bytes` and `max_inflate_bytes`; `write_ifc()`
-raises `ValueError` while a stream is unread. The browser viewer keeps the
-default limits and wasm32's 4 GiB memory ceiling.
+raises `ValueError` while a stream is unread. The browser viewer opens a file
+at the default limits and, when a stream is not read, shows "Part of the file
+not read" in the File status panel with a "Retry with large-model limits"
+button, which reopens the same file with `--large-model`'s limits (streams up
+to 2 GiB). A browser tab can use at most 4 GiB of memory, so a very large
+model can still fail to open there; `rvt-ifc --large-model` is not held to a
+tab's 4 GiB (its caps are a 2 GiB stream and, on a 64-bit machine, 8 GiB
+inflated, and a file over 2 GiB is rejected whatever the flags).
 
 Two exports of the same file are the same bytes except for the export time,
 which the IFC header and owner history record. Set `SOURCE_DATE_EPOCH` (Unix
@@ -362,7 +424,12 @@ rvt-rs writes IFC4 in metres, with the project at Revit's internal origin:
 `IfcMapConversion`. A Revit export made with shared coordinates or a
 survey point therefore sits elsewhere in a federated model; one made with
 Revit's built-in "IFC4 Reference View" setup and its default coordinate base
-is the closer comparison (not yet checked on a Revit seat). Then:
+is the closer comparison (not yet checked on a Revit seat). `rvt-info model.rvt --site` reports the project's site as
+Revit's export places it (latitude, longitude, and the internal origin's position and turn in shared coordinates),
+so you can see how far the two will sit apart; `rvt-ifc --site` writes the latitude and longitude into the IFC
+and turns the site as Revit's export does. `rvt-ifc` writes no `IfcMapConversion`, with or without `--site`: on the
+models read, the CRS Revit's export names sits in an export setup stored in the `.rvt`, not in the project's site,
+and most of them store two setups naming different codes (RE-505). Then:
 
 ```bash
 rvt-ifc model.rvt -o ours.ifc --diagnostics ours.diagnostics.json --anonymize
@@ -375,6 +442,15 @@ objects only on one side are what a [practitioner
 report](https://github.com/DrunkOnJava/rvt-rs/issues/new?template=practitioner_report.yml)
 needs; no model file is.
 
+To check what the sidecar reports against the file itself, `--element-provenance`
+adds where each decoded element was read from: its stream, its byte offset in
+the inflated stream (the bytes `rvt-dump` writes as `Partitions_NN.decomp`) and
+its class. It is off by default, since the list is much larger than the rest of
+the sidecar ([Export diagnostics](export-diagnostics.md#cli)).
+`--export-decisions` adds why each element was left out, a body is only its
+record's box, an opening was not cut or an outline was not read, one entry per
+element and bounded per reason ([Export decisions](export-diagnostics.md#export-decisions)).
+
 ## Understand Warnings
 
 The most important status words are:
@@ -384,8 +460,10 @@ The most important status words are:
 | Supported profile | The decoded output meets the current export profile. |
 | Scaffold-only export | IFC can be written as a framework, but no validated building elements were decoded. |
 | Partial decode | Some data was recovered, but warnings, unsupported features, or missing geometry remain. |
+| Experimental Revit release | Model elements were recovered, but the file's Revit release is read experimentally: too few files of it are measured against Revit's own export to rely on its elements. |
+| Element records not exported | Model elements were recovered, but some element records belong to ElementIds the file's element table does not declare and are not exported. |
 | Supported file, unsupported model layout | The file opened, but rvt-rs did not recover validated model elements from this layout. |
-| Unsupported Revit version | The file opened, but its version is outside the 2015 to 2027 releases rvt-rs reads. |
+| Unsupported Revit version | The file opened, but its version is outside the 2008 to 2027 releases rvt-rs reads. |
 | Corrupt or unreadable file | The input could not be opened as a readable Revit OLE/CFB container. |
 | Parser bug, please report | The file opened, but diagnostics could not classify export readiness. |
 

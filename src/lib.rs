@@ -2,7 +2,7 @@
 //!
 //! Reads `.rvt`, `.rfa`, `.rte` and `.rft` files without Revit or any
 //! Autodesk component: metadata, previews and the embedded schema of every
-//! release from 2016 to 2026, and, on Revit 2024 and 2025 project files, the
+//! release from 2016 to 2027, and, on Revit 2024 and 2025 project files, the
 //! building itself (typed elements with Revit's ElementIds, names, types,
 //! storeys, materials, layers, GlobalIds and some type parameters), written
 //! out as IFC4, glTF or plan SVG.
@@ -93,6 +93,7 @@
 //! - [`formats`]: `Formats/Latest`: every serialized class, its tag, parent and field types
 //! - [`class_index`]: a fast inventory of the class names a file declares
 //! - [`elem_table`]: `Global/ElemTable`: the ElementIds a file declares
+//! - [`element_id`]: [`ElementId`], an element's id in its document
 //! - [`partitions`]: the `Partitions/NN` stream header and chunk splitter
 //! - [`object_graph`]: document history and string records
 //! - [`elements`]: typed elements and the per-class decoders
@@ -100,7 +101,7 @@
 //! - [`walker`]: the element walk: every element a file yields, with its provenance
 //! - [`parse_mode`]: strict and lossy parse results with diagnostics
 //! - [`control`]: cooperative cancellation and progress for long scans
-//! - [`geometry`]: geometry primitives the element walk and the exporters share
+//! - [`geometry`]: points and curves, and the recovery of element geometry from the typed views
 //! - [`level_bind`]: fail-closed binding of Levels to building storeys
 //! - [`ifc`]: IFC4, glTF, plan SVG and CSV export, with diagnostics
 //! - [`capability`]: the capability manifest built from `docs/support-matrix.json`
@@ -150,7 +151,8 @@
 #![warn(rust_2024_compatibility)]
 #![warn(missing_debug_implementations)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// SEC-11 + SEC-12 + SEC-13: forbid `unsafe` in the core library.
+// Tracker: SEC-11, SEC-12, SEC-13.
+// Forbid `unsafe` in the core library.
 // Revit files come from untrusted sources, so any raw-pointer or
 // uninit-memory manoeuvre is a potential parser vulnerability.
 // `forbid` is one step stronger than `deny` — it cannot be locally
@@ -159,7 +161,7 @@
 //
 // The pyo3 Python bindings are the one legitimate place where
 // `unsafe fn` / `unsafe impl` appear (pyo3's `#[pyclass]` macros
-// expand into them). SEC-12 moved those bindings to the separate
+// expand into them), so those bindings live in the separate
 // `rvt-py` workspace member crate, which has its own `unsafe_code`
 // allowance. This root crate is unconditionally `forbid`-ed —
 // there is no feature flag or cfg that can turn this off.
@@ -167,6 +169,7 @@
 
 pub mod arc_wall_record;
 pub mod basic_file_info;
+mod budget;
 pub mod capability;
 pub mod class_index;
 #[doc(hidden)]
@@ -192,8 +195,10 @@ pub mod project_information;
 pub mod reader;
 pub mod redact;
 pub mod round_trip;
+pub mod site;
 pub mod streams;
 pub mod transmission_data;
+mod vector_math;
 pub mod walker;
 pub mod writer;
 
@@ -212,17 +217,19 @@ mod research;
     reason = "keeps every crate::<research module> path working; not every module is named outside research"
 )]
 pub(crate) use research::{
-    class_tag_map, compound_framing, element_record_beam_cuts, element_record_column_cuts,
-    element_record_level_refs, element_record_plan_profiles, element_record_storeys,
-    element_record_wall_joins, es_refs, evidence, identity, native_column_joins, native_connectors,
+    element_record_beam_cuts, element_record_column_cuts, element_record_level_refs,
+    element_record_plan_profiles, element_record_storeys, element_record_wall_joins, es_refs,
+    evidence, graph_value, identity, native_area_regions, native_column_joins, native_connectors,
     native_document, native_duct_shapes, native_element, native_element_parameters,
     native_element_types, native_empty_faces, native_es_catalog, native_extensible_storage,
-    native_family_forms, native_graphics_traversal, native_index, native_instance_materials,
-    native_metadata, native_mullion_hosts, native_parameter_definitions, native_parameters,
-    native_parametric_mesh, native_parametric_surface, native_rendered_content, native_saved_glb,
-    native_saved_materials, native_saved_mesh, native_saved_scene, native_segments, native_stairs,
-    native_symbol_cuts, native_type_materials, native_wall_types, native_walls,
-    partition_arc_walls, partition_area_records, partition_beam_axes, partition_column_nodes,
+    native_family_forms, native_form_geometry, native_graphics_traversal, native_index,
+    native_instance_materials, native_instance_types, native_json, native_metadata,
+    native_mullion_hosts, native_multistory_stairs, native_parameter_definitions,
+    native_parameters, native_parametric_mesh, native_parametric_surface, native_phases,
+    native_project_units, native_rendered_content, native_saved_mesh, native_saved_scene,
+    native_segments, native_stairs, native_symbol_cuts, native_type_materials, native_wall_cuts,
+    native_wall_types, native_walls, partition_arc_walls, partition_area_boundaries,
+    partition_area_records, partition_beam_axes, partition_column_nodes,
     partition_compound_structure, partition_connector_pairs, partition_curtain_materials,
     partition_curve_fields, partition_design_options, partition_element_records,
     partition_element_records_2023, partition_fitting_sizes, partition_id_objects,
@@ -231,17 +238,18 @@ pub(crate) use research::{
     partition_names, partition_phases, partition_pipe_axes, partition_roof_slopes,
     partition_room_boundaries, partition_room_parameters, partition_scanner, partition_schema_mvp,
     partition_stairs, partition_type_materials, partition_type_parameters, partition_type_records,
-    rect_opening_index, relations, revit_global_ids, schema_registry,
+    rect_opening_index, revit_global_ids, schema_registry,
 };
 
 // Python bindings live in their own workspace member crate
-// (`rvt-py/`) as of SEC-12 / SEC-13, so pyo3's unavoidable
+// (`rvt-py/`), so pyo3's unavoidable
 // `unsafe impl` / `unsafe fn` macro-expansions don't require
 // this crate to relax its unconditional `#![forbid(unsafe_code)]`.
 // The wheel on PyPI is still called `rvt`; build it with
 // `maturin build --manifest-path rvt-py/Cargo.toml`.
 
-// The WASM bindings (VW1-01) are their own crate, `rvt-wasm` (C6).
+// Tracker: VW1-01, C6.
+// The WASM bindings are their own crate, `rvt-wasm`.
 
 pub use element_id::ElementId;
 pub use error::{Error, Result};

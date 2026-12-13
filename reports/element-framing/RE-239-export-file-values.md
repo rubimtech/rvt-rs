@@ -67,6 +67,8 @@ Nothing changes. These values are out of W7's scope and listed here per model:
 | Core Interior | 0 | its reference export writes no property sets |
 | R2025 models | 0 | each such property is on an entity revit-ifc's definitions give its set, in a set matched by the start of its entity's name (RE-235 §1), or on an unfilled opening |
 
+Since 2026-10-30 `tools/re/psets_vs_ifc.py` counts these values apart rather than as missing (`export_file_values`): in an IFC4 Reference View export, `Pset_DoorWindowGlazingType` on an element that is not a door or a window, and `Pset_SpaceOccupancyRequirements`, since revit-ifc's certified list for that view creates neither set (§1). The `FI_` sets are not standard sets, so the census never scored them. On the same exports of `main` at b09310a6 (Measure runs 41129217725 and 41129221110 before, 41129224669 and 41129228138 after), the census sets aside 1,981 values as built (1,692 glazing, 234 `OccupancyType`, 55 `OccupancyNumber`) and 1,907 at permit; equal is unchanged on every model, different goes from 56 to 1 on both office files, and with `--revit-set-placement` missing goes from 2,381 to 455 as built and from 2,304 to 452 at permit. The glazing set on doors and windows is still scored: 535 and 531 values each, all equal.
+
 The rest of what the office's export writes and rvt-rs does not (`Pset_MemberCommon.IsExternal` on 10,003 mullions, `Pset_PlateCommon.IsExternal` on 260 panels, sloped slabs' `PitchAngle`, beams' `Span`, `Slope` and `Roll`) is placed by revit-ifc's own rules and stays in W7. No file maps a value onto the mullions and panels: the probe finds no saved Yes/No or text parameter on any of the 10,003 mullions, and none but the two empty IFC export parameters (-1019016, -1019014) on the panels, so their `IsExternal` is revit-ifc's calculation, whose host rule RE-226 §2 measured negative. Quantities are not counted here or in W7's census yet (#1016).
 
 ## 6. Reproduce
@@ -79,3 +81,23 @@ gh workflow run measure.yml --ref main -f ref=main -f base=none -f nordic=true -
 ```
 
 The listing of §1 is `psets_vs_ifc.txt` in any Measure run with `nordic=true`; `PSETS_MISSING` (#1013) names the properties it lists object by object.
+
+## 7. The values the census sets aside, checked on IFC4 exports (2026-10-29)
+
+`tools/re/psets_vs_ifc.py` sets aside what rvt-rs writes where Revit's reference export cannot have written it: Core Interior's export has no property sets (§5, #1115), and RE1's are IFC2X3, which defines no place for some IFC4 properties (#1118). That is 4,210 values in 25 properties. Each property was checked against Revit's IFC4 exports of the BIM4LCA office (as built, at permit) and the R2025 models (Measure [40981313275](https://github.com/DrunkOnJava/rvt-rs/actions/runs/40981313275) and, before either change, [40977753002](https://github.com/DrunkOnJava/rvt-rs/actions/runs/40977753002)):
+
+| | properties | values set aside |
+|---|---:|---:|
+| written by Revit's IFC4 exports and equal there, never different or extra | 19 | 2,506 |
+| equal and never different there, with an extra only on elements Revit's export leaves out (column 1927742, 17 openings) | 5 | 1,684 |
+| in no IFC4 export: `Pset_ShadingDeviceCommon.Reference` | 1 | 20 |
+
+The middle row's properties are `Pset_EnvironmentalImpactIndicators.Reference`, `Pset_ColumnCommon.IsExternal` and `Reference`, `Pset_ReinforcementBarPitchOfColumn.Reference` and `Pset_OpeningElementCommon.Reference`: their extras are elements Revit's export does not hold (W4, RE-262), not values. No reference export holds an `IfcShadingDevice`, so nothing confirms that Revit writes `Pset_ShadingDeviceCommon.Reference`. The maintainer chose to keep both set-asides and to leave that property out until a Revit IFC4 export confirms it (2026-10-29), and then, for every set, to write `Reference` only where a Revit export confirms it. rvt-rs can write `Reference` in 44 standard sets for the entities it exports. 34 are confirmed: 31 equal on the office's and the R2025 models' IFC4 exports and never written where Revit's export leaves them out, and the duct fitting, duct segment and pipe fitting types on RE1's IFC2X3 exports. They are `CONFIRMED_REFERENCE_SETS` (`src/ifc/export_content.rs`). The others get no `Reference`:
+
+- `Pset_ShadingDeviceCommon`: in no reference export;
+- `Pset_AlarmTypeCommon`: Revit's IFC2X3 export of RE1 Electrical writes its 5 alarms as `IfcDistributionControlElement`s, which the set does not apply to, so no export can confirm it (their type name is in `Pset_QuantityTakeOff`, which rvt-rs writes as `Pset_EnvironmentalImpactIndicators`);
+- `Pset_FootingCommon`, `Pset_ReinforcementBarCountOfIndependentFooting`, `Pset_ReinforcementBarPitchOfContinuousFooting`, `Pset_ReinforcingBarCommon`, `Pset_ElementComponentCommon`, `Pset_TransportElementCommon`, `Pset_RampFlightCommon`: no reference export confirms them (only BIMcollab's 2015 structural model has footings, and its results are counts only);
+- `Pset_BuildingStoreyCommon`: a storey is never given `Reference`.
+
+A set joins the list when a reference export confirms it.
+

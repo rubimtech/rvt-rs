@@ -17,15 +17,21 @@
 //! mapped items, changes the profile emission — this test catches
 //! it with a specific failure message per entity category.
 //!
-//! Output optionally dumped to `tests/fixtures/synthetic-structural.ifc`
-//! when `DUMP_IFC_STRUCTURAL=1` is set (matches the `DUMP_IFC`
-//! pattern in `ifc_synthetic_project.rs`).
+//! The output, written at a fixed timestamp, goes to
+//! `$CARGO_TARGET_TMPDIR/synthetic-fixtures/synthetic-structural.ifc`
+//! (`common::write_synthetic_output`), where CI validates it with
+//! IfcOpenShell; `tests/fixtures/synthetic-structural.ifc`, the viewer's
+//! download copy, is refreshed from it at each release. Setting
+//! `DUMP_IFC_STRUCTURAL` rewrites that copy.
 
 use rvt::ifc::entities::{
     BrepTriangle, Extrusion, IfcEntity, MaterialProfile, MaterialProfileSet, RepresentationMap,
     SolidShape,
 };
+use rvt::ifc::step_writer::{StepOptions, write_step_with_options};
 use rvt::ifc::{IfcModel, MaterialInfo, Storey, write_step};
+
+mod common;
 
 fn pick_owner_history_placeholder(s: &str) -> bool {
     s.contains("IFCOWNERHISTORY(")
@@ -275,13 +281,33 @@ fn synthetic_structural_ifc_has_expected_entity_counts() {
         material_layer_usages: Default::default(),
         element_type_materials: Default::default(),
         element_type_ids: Default::default(),
+        framing_members: Default::default(),
+        sketched_runs: Default::default(),
+        stairs_without_flights: Default::default(),
         type_property_sets: Default::default(),
+        type_entity_sets: Default::default(),
         material_constituent_sets: Vec::new(),
         opening_cuts: Default::default(),
         body_pieces: Default::default(),
+        storey_properties: Default::default(),
+        filler_sizes: Default::default(),
+        wall_cut_openings_left_out: Default::default(),
+        wall_end_reads_unmarked: Default::default(),
+        wall_profile_height_checks: Default::default(),
+        port_joins_left_out: Default::default(),
+        container_ramps: Default::default(),
+        ramp_flight_widths: Default::default(),
+        part_materials: Default::default(),
+        site_reference: None,
     };
 
     let step = write_step(&model);
+    let fixture = write_step_with_options(
+        &model,
+        &StepOptions {
+            timestamp: Some(common::SYNTHETIC_FIXTURE_TIMESTAMP),
+        },
+    );
 
     // --- Structural / profile counts ---
     // Two columns, both with distinct profile emission.
@@ -364,7 +390,9 @@ fn synthetic_structural_ifc_has_expected_entity_counts() {
             .join("fixtures");
         std::fs::create_dir_all(&out_dir).expect("fixtures dir");
         let out_path = out_dir.join("synthetic-structural.ifc");
-        std::fs::write(&out_path, &step).expect("write ifc");
+        std::fs::write(&out_path, &fixture).expect("write ifc");
         eprintln!("wrote {}", out_path.display());
     }
+
+    common::write_synthetic_output("synthetic-structural.ifc", &fixture);
 }

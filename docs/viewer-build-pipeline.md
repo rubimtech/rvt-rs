@@ -5,11 +5,14 @@ The Rust-side viewer data model is complete (see
 the WASM + JavaScript + deployment work so any contributor picking
 up the frontend work has a concrete recipe.
 
-VW1-01 through VW1-24 have shipped; the viewer is live at
-<https://drunkonjava.github.io/rvt-rs/> and the workflow below is
-`.github/workflows/deploy-viewer.yml` as built, not as proposed.
-Read the recipe as the reason each piece is shaped the way it is.
-Three later changes are not reflected in the snippets. The bindings
+VW1-01 through VW1-24 have shipped, except VW1-20's chunked scene
+graph (see VW1-20 below); the viewer is live at
+<https://drunkonjava.github.io/rvt-rs/> and the workflow below is an
+early sketch of `.github/workflows/deploy-viewer.yml` as built, not as
+proposed: the file runs four jobs today (`build`, `tests`, `measure`,
+`deploy`), builds on Node 24 and pins the v5 Pages actions. Read the
+recipe as the reason each piece is shaped the way it is.
+Four later changes are not reflected in the snippets. The bindings
 moved from `src/wasm.rs`, behind a `wasm` feature, to their own crate,
 [`rvt-wasm`](../rvt-wasm/src/lib.rs), built with
 `wasm-pack build rvt-wasm --target web --out-dir ../viewer/pkg --out-name rvt`,
@@ -21,7 +24,10 @@ group became per-ref, leaving only the deploy job on the shared
 `pages` group, so two queued pull-request builds no longer cancel
 each other
 ([#260](https://github.com/DrunkOnJava/rvt-rs/pull/260), merged
-2026-09-19).
+2026-09-19). The fourth: the workflow builds the WASM once and uploads it
+(with `gen-fixture`, `rvt-elements` and the WASM's sha256), and the browser tests
+(`viewer-test.yml`) download that file instead of building their own, so the
+site is published from the bytes that were tested (#1457).
 
 ## VW1-01 — WASM build of `rvt-core`
 
@@ -81,9 +87,7 @@ pub fn build_scene_graph(model: JsValue) -> Result<JsValue, JsValue> {
 }
 
 // Repeat for every function in viewer-api.md:
-//   model_to_glb, render_plan_svg, element_info_panel, build_schedule,
-//   encode_to_fragment, decode_from_fragment, CategoryFilter::apply,
-//   Measurement builders, camera controls.
+//   model_to_glb, render_plan_svg, element_info_panel, build_schedule.
 ```
 
 ### `src/lib.rs` changes
@@ -106,11 +110,9 @@ wasm-pack build rvt-wasm --target web --out-dir ../viewer/pkg --out-name rvt
 
 ### Makefile target
 
-```make
-.PHONY: wasm
-wasm:
-	wasm-pack build rvt-wasm --target web --out-dir ../viewer/pkg --out-name rvt
-```
+There is no `Makefile` in the repository, so `make wasm` has nothing to
+run; the shortcut is the command above, from the repo root as
+[`docs/install.md`](install.md) gives it.
 
 ### CI check (VW1-01)
 
@@ -139,12 +141,12 @@ names (wasm-bindgen's default).
 TypeScript usage:
 
 ```ts
-import init, { openRvtBytes, buildSceneGraph, modelToGlb } from 'rvt';
+import init, { openRvtBytesWithDiagnosticsMode, buildSceneGraph, modelToGlb } from 'rvt';
 
 await init();  // load the .wasm
 
 const bytes = await file.arrayBuffer();
-const model = openRvtBytes(new Uint8Array(bytes));
+const { model } = openRvtBytesWithDiagnosticsMode(new Uint8Array(bytes), 'scaffold');
 const scene = buildSceneGraph(model);
 const glb = modelToGlb(model);  // Uint8Array
 ```
@@ -165,9 +167,9 @@ loader.load(url, (gltf) => {
 });
 ```
 
-Camera binding: the Rust-side `CameraState::eye()` gives the
-world-space camera position; apply it to Three.js's `PerspectiveCamera`
-or `OrthographicCamera` per `ViewMode::is_orthographic()`.
+Camera binding: the viewer drives its own Three.js
+`PerspectiveCamera` or `OrthographicCamera` (`viewer/src/main.ts`); the
+Rust `CameraState` only carries a pose inside a shared `ViewerState`.
 
 Click-picking: Three.js `Raycaster` returns the intersected object;
 use the `userData.entityIndex` to call
@@ -184,8 +186,8 @@ against the 3-D scene even though this page documented
 The panel itself is rendered, not computed, in TypeScript. The Rust
 `element_info_panel` returns display-ready rows — name, IFC type and
 predefined type, the ElementId (`type_guid`, which the panel labels
-ElementId and pairs with Revit's GlobalId from the model), the resolved
-storey (its `index` addresses
+ElementId and pairs with Revit's GlobalId from the model), the storey the
+IFC export puts the element in (its `index` addresses
 the same `IFCBUILDINGSTOREY` scene node, so the row is clickable),
 placement and extents in feet, the property set as unit-carrying
 rows with booleans as `Yes` / `No`, and `host` / `hosted` rows for
@@ -194,7 +196,10 @@ omitted; `missing` drives a "not recovered" note only where the
 export diagnostics agree the field is a known decode gap.
 `build_schedule` likewise returns `Schedule::groups`, the per-IFC-type
 breakdown (biggest first) the schedule panel lists and highlights
-from. Keep unit formatting and index resolution on the Rust side:
+from. The schedule, the tree and the panel take the storey of each element,
+and which elements they list, from the export's own placement decision
+(`step_writer::placements`, `storey_of`), as the MCP server and the elements
+CSV do. Keep unit formatting and index resolution on the Rust side:
 the frontend should never re-derive a unit or an index to name.
 
 ## VW1-18 — Static site on GitHub Pages
@@ -204,10 +209,12 @@ Create a `viewer/` subdirectory with:
 ```
 viewer/
 ├── index.html
-├── main.ts
-├── demos/              # content from docs/viewer-demos.json
-│   ├── rac_basic_sample_family_2024.rfa
-│   └── ...
+├── src/
+│   └── main.ts
+├── public/
+│   └── demos/          # content from docs/viewer-demos.json
+│       ├── rac_basic_sample_family_2024.rfa
+│       └── ...
 ├── pkg/                # wasm-pack output (git-ignored, built in CI)
 └── vite.config.ts      # or any JS build tool
 ```
@@ -231,7 +238,6 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - run: cargo install wasm-pack
       - run: wasm-pack build rvt-wasm --target web --out-dir ../viewer/pkg --out-name rvt
-             --out-dir viewer/pkg
       - uses: pnpm/action-setup@v6
         with: { package_json_file: viewer/package.json }
       - uses: actions/setup-node@v4
@@ -248,15 +254,15 @@ Custom domain + HTTPS handled by GitHub Pages defaults.
 ## VW1-19 — WebWorker offloading
 
 Large RFAs (multi-megabyte) block the main thread when decoded
-synchronously. Solution: run `openRvtBytes` + `buildSceneGraph`
-in a dedicated worker.
+synchronously. Solution: run `openRvtBytesWithDiagnosticsMode` +
+`buildSceneGraph` in a dedicated worker.
 
 ```ts
 // worker.ts
-import init, { openRvtBytes, buildSceneGraph } from 'rvt';
+import init, { openRvtBytesWithDiagnosticsMode, buildSceneGraph } from 'rvt';
 self.onmessage = async (e) => {
     await init();
-    const model = openRvtBytes(e.data.bytes);
+    const { model } = openRvtBytesWithDiagnosticsMode(e.data.bytes, 'scaffold');
     const scene = buildSceneGraph(model);
     self.postMessage({ model, scene });
 };
@@ -319,10 +325,12 @@ Natively, `rvt-ifc --mode geometry` on Core Interior went from
 26.07 s / 2641.4 MiB peak RSS to **1.69 s / 490.1 MiB** (Apple
 Silicon, `/usr/bin/time -l`, best of three); in the browser the same
 33.7 MB file decodes in **about 3 s**, measured on the deployed
-site. Output is byte-identical. The viewer's loading-card estimate
-follows that measurement — `DECODE_BYTES_PER_SECOND` is 11 MB/s
-since #271 — and the bar stays indeterminate, because a chunked
-progress signal is still the unshipped work described above.
+site. Output is byte-identical once the writer's two wall-clock stamps
+are normalised. The viewer's loading-card estimate
+opened with that measurement — `DECODE_BYTES_PER_SECOND` is 11 MB/s
+since #271 — and the bar swept, because the decoder reported no
+progress. Since #1195 it does: the card shows the decoder's own stages
+(see [`viewer-api.md`](viewer-api.md#decode-progress)).
 
 ## VW1-23 — Drag-and-drop user RVT support
 

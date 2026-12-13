@@ -25,8 +25,6 @@ mod column_cut_body;
 mod column_node_z;
 #[path = "../common_reference.rs"]
 mod common_reference;
-#[path = "../control_cancellation.rs"]
-mod control_cancellation;
 #[path = "../corpus_tier2_health.rs"]
 mod corpus_tier2_health;
 #[path = "../covering_finish.rs"]
@@ -63,8 +61,18 @@ mod element_materials;
 mod element_names;
 #[path = "../element_parameters.rs"]
 mod element_parameters;
+#[path = "../element_provenance_offsets.rs"]
+mod element_provenance_offsets;
+#[path = "../element_record_stages.rs"]
+mod element_record_stages;
 #[path = "../element_records_2025.rs"]
 mod element_records_2025;
+#[path = "../export_decisions_counts.rs"]
+mod export_decisions_counts;
+#[path = "../family_2014_extrusions.rs"]
+mod family_2014_extrusions;
+#[path = "../family_blends.rs"]
+mod family_blends;
 #[path = "../family_instance_ports.rs"]
 mod family_instance_ports;
 #[path = "../field_type_coverage.rs"]
@@ -73,8 +81,8 @@ mod field_type_coverage;
 mod fitting_nominal_diameter;
 #[path = "../fuzz_regressions.rs"]
 mod fuzz_regressions;
-#[path = "../graceful_degradation.rs"]
-mod graceful_degradation;
+#[path = "../history_hardening.rs"]
+mod history_hardening;
 #[path = "../ifc_export_overrides.rs"]
 mod ifc_export_overrides;
 #[path = "../ifc_roundtrip.rs"]
@@ -113,14 +121,14 @@ mod parameter_diagnostics;
 mod partition_record_chain;
 #[path = "../partition_scanner.rs"]
 mod partition_scanner;
+#[path = "../phase_filter.rs"]
+mod phase_filter;
 #[path = "../port_nesting.rs"]
 mod port_nesting;
 #[path = "../project_corpus_smoke.rs"]
 mod project_corpus_smoke;
 #[path = "../project_count_fixtures.rs"]
 mod project_count_fixtures;
-#[path = "../proptest_parsers.rs"]
-mod proptest_parsers;
 #[path = "../proxy_ports.rs"]
 mod proxy_ports;
 #[path = "../railing_type.rs"]
@@ -155,6 +163,12 @@ mod rvt_inspect_cli;
 mod rvt_schedule_cli;
 #[path = "../samples.rs"]
 mod samples;
+#[path = "../saved_hermite_recovery.rs"]
+mod saved_hermite_recovery;
+#[path = "../saved_mesh_limits.rs"]
+mod saved_mesh_limits;
+#[path = "../saved_shared_plane_boundary.rs"]
+mod saved_shared_plane_boundary;
 #[path = "../schema_bbox_marker.rs"]
 mod schema_bbox_marker;
 #[path = "../schema_registry_catalogs.rs"]
@@ -163,6 +177,8 @@ mod schema_registry_catalogs;
 mod segment_length;
 #[path = "../serial_number.rs"]
 mod serial_number;
+#[path = "../site_location.rs"]
+mod site_location;
 #[path = "../space_common.rs"]
 mod space_common;
 #[path = "../space_containment.rs"]
@@ -173,6 +189,8 @@ mod space_types;
 mod spatial_property_sets;
 #[path = "../support_matrix.rs"]
 mod support_matrix;
+#[path = "../symbol_graphics.rs"]
+mod symbol_graphics;
 #[path = "../tapered_walls_2025.rs"]
 mod tapered_walls_2025;
 #[path = "../type_global_ids.rs"]
@@ -181,10 +199,15 @@ mod type_global_ids;
 mod typed_no_geometry_types;
 #[path = "../unfilled_openings.rs"]
 mod unfilled_openings;
+#[path = "../value_sources_offsets.rs"]
+mod value_sources_offsets;
+#[path = "../views.rs"]
+mod views;
 #[path = "../walker_to_ifc_integration.rs"]
 mod walker_to_ifc_integration;
 #[path = "../wall_profile_openings.rs"]
 mod wall_profile_openings;
+
 #[path = "../witness_registry.rs"]
 mod witness_registry;
 #[path = "../witness_verdict.rs"]

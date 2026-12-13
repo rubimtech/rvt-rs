@@ -9,13 +9,19 @@
 //! - `rvt-elem-table --json`: the parsed records number the table's
 //!   `record_count`, their ids rise strictly, and every owner is a declared id;
 //! - `rvt-history --json`: the releases named rise and end with the file's own;
-//! - `rvt-analyze --json`: the identity's release is the file's;
+//! - `rvt-analyze --json`: the identity's release is the file's, and with
+//!   `--redact` no Windows user folder, Autodesk OneDrive path or internal
+//!   project-id folder survives, where the reports without it name some;
+//! - `rvt-doc --json`: a file run from under a user folder and an Autodesk
+//!   OneDrive folder prints both in its path, and with `--redact` neither
+//!   survives anywhere in the output while the fields and notes are unchanged;
 //! - `rvt-diff`: a file against itself has every stream identical, and two
 //!   releases of the same family differ in some stream;
 //! - `rvt-ifc-compare --fail-on-diff`: an export against itself exits 0 with
 //!   no entity count delta, and against Revit's own export exits 2;
-//! - `rvt-write`: patching `Formats/Latest` or `Global/Latest` with its own
-//!   decompressed bytes either writes a file whose patched stream rvt-rs reads
+//! - `rvt-write`: patching `Formats/Latest` (bytes given inline) or
+//!   `Global/Latest` (bytes given as base64) with its own decompressed bytes
+//!   either writes a file whose patched stream rvt-rs reads
 //!   back as the same bytes, the other streams byte-identical, or is refused
 //!   with an error naming the stored pages; never exits 0 with a stream that
 //!   does not decode.
@@ -61,6 +67,27 @@ fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rvt-rs-cli-real-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
+}
+
+/// Standard base64 with `=` padding, the form `rvt-write`'s
+/// `new_decompressed_base64` takes.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// Every four-digit release year (2000 to 2099) in `text`, in order.
@@ -309,6 +336,96 @@ fn ifc_compare_tells_an_export_from_itself_and_from_revits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// RE-326: `rvt-ifc --phase` names the phase the export shows. RE1
+/// Architecture's phases are Existing (12589) and New Construction (86961),
+/// and its 11 rooms are in the second, the last.
+#[test]
+fn ifc_phase_option_chooses_the_export_phase_of_a_real_file() {
+    let Some(rvt) = project("RE1-Architecture.rvt") else {
+        eprintln!("skipping: RE1-Architecture.rvt absent");
+        return;
+    };
+    let dir = scratch("ifc-phase");
+    let export = |tag: &str, phase: Option<&str>| {
+        let ifc = dir.join(format!("{tag}.ifc"));
+        let diagnostics = dir.join(format!("{tag}.json"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rvt-ifc"));
+        command
+            .env("SOURCE_DATE_EPOCH", "0")
+            .arg(&rvt)
+            .arg("-o")
+            .arg(&ifc)
+            .arg("--diagnostics")
+            .arg(&diagnostics);
+        if let Some(phase) = phase {
+            command.arg("--phase").arg(phase);
+        }
+        (command.output().expect("run rvt-ifc"), ifc, diagnostics)
+    };
+    let read_json = |path: &PathBuf| -> Value {
+        serde_json::from_slice(&std::fs::read(path).expect("diagnostics"))
+            .expect("diagnostics JSON")
+    };
+    let spaces = |json: &Value| json["exported"]["by_ifc_type"]["IFCSPACE"].as_u64();
+    let room_items = |json: &Value| -> Vec<Value> {
+        json["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .filter(|item| item["reason"] == "room_not_in_export_phase")
+            .cloned()
+            .collect()
+    };
+
+    // The default is the last phase: every room is written and none is counted.
+    let (output, default_ifc, default_json) = export("default", None);
+    ok("rvt-ifc", &output);
+    let default_diagnostics = read_json(&default_json);
+    assert_eq!(spaces(&default_diagnostics), Some(11), "rooms by default");
+    assert!(room_items(&default_diagnostics).is_empty());
+    let default_bytes = std::fs::read(&default_ifc).expect("default IFC");
+
+    // The last phase named, by its name and by its ElementId, is the default.
+    for (tag, phase) in [("by-name", "New Construction"), ("by-id", "86961")] {
+        let (output, ifc, _) = export(tag, Some(phase));
+        ok("rvt-ifc", &output);
+        assert_eq!(
+            std::fs::read(&ifc).expect("IFC"),
+            default_bytes,
+            "--phase {phase} is the default export"
+        );
+    }
+
+    // The first phase leaves out the 11 rooms, which sit in the second, and
+    // counts them by it.
+    let (output, ifc, diagnostics) = export("existing", Some("Existing"));
+    ok("rvt-ifc", &output);
+    assert!(ifc.exists());
+    let json = read_json(&diagnostics);
+    assert_eq!(
+        spaces(&json).unwrap_or(0),
+        0,
+        "rooms written for the first phase"
+    );
+    let items = room_items(&json);
+    assert_eq!(items.len(), 1, "room items: {items:?}");
+    assert_eq!(items[0]["count"], 11);
+    assert_eq!(items[0]["classes"]["Room"], 11);
+    assert_eq!(items[0]["phase"], "New Construction");
+
+    // A phase the file does not list is an error that lists its phases, and
+    // nothing is written.
+    let (output, ifc, _) = export("unknown", Some("No such phase"));
+    assert_eq!(output.status.code(), Some(1), "an unknown phase");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Existing") && stderr.contains("New Construction"),
+        "the error lists the file's phases: {stderr}"
+    );
+    assert!(!ifc.exists(), "no IFC for an unknown phase");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn write_round_trips_or_refuses_a_streams_own_bytes() {
     let files = families();
@@ -327,9 +444,14 @@ fn write_round_trips_or_refuses_a_streams_own_bytes() {
             let decoded = rvt::research::native_document::read_single(&mut rf, stream)
                 .expect("decode source stream");
             let manifest = dir.join("patches.json");
-            let patches = serde_json::json!({
-                "patches": [{ "stream_name": stream, "new_decompressed": decoded, "framing": framing }]
-            });
+            // The two streams take the manifest's two byte forms, so both
+            // of rvt-write's decoders are exercised.
+            let patch = if stream == "Global/Latest" {
+                serde_json::json!({ "stream_name": stream, "new_decompressed_base64": base64(&decoded), "framing": framing })
+            } else {
+                serde_json::json!({ "stream_name": stream, "new_decompressed": decoded, "framing": framing })
+            };
+            let patches = serde_json::json!({ "patches": [patch] });
             std::fs::write(&manifest, serde_json::to_vec(&patches).expect("manifest"))
                 .expect("write manifest");
             let target = dir.join(format!("patched-{year}.rfa"));
@@ -390,4 +512,119 @@ fn write_round_trips_or_refuses_a_streams_own_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!("rvt-write: {written_ok} patches round-tripped, {refused} refused");
     assert!(written_ok > 0, "no patch round-tripped");
+}
+
+/// Every string in a JSON document.
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn analyze_redact_leaves_no_user_folder_or_autodesk_internal_path() {
+    let files = families();
+    if files.is_empty() {
+        eprintln!("skipping: family corpus missing");
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_rvt-analyze");
+    let mut to_scrub = 0;
+    for (year, path) in &files {
+        let report = |redact: bool| -> Vec<String> {
+            let mut args = vec![path.as_os_str(), "--json".as_ref()];
+            if redact {
+                args.push("--redact".as_ref());
+            }
+            let json: Value = serde_json::from_str(&ok(bin, &run(bin, &args))).expect("JSON");
+            let mut out = Vec::new();
+            strings(&json, &mut out);
+            out
+        };
+        to_scrub += report(false)
+            .iter()
+            .filter(|s| {
+                s.contains("\\Users\\")
+                    || s.contains("/Users/")
+                    || s.contains("OneDrive - Autodesk")
+            })
+            .count();
+        for s in report(true) {
+            for folder in ["\\Users\\", "/Users/"] {
+                for (i, _) in s.match_indices(folder) {
+                    assert!(
+                        s[i + folder.len()..].starts_with("<redacted>"),
+                        "{year}: a user folder survives --redact: {s}"
+                    );
+                }
+            }
+            assert!(
+                !s.contains("OneDrive - Autodesk"),
+                "{year}: an Autodesk OneDrive path survives --redact: {s}"
+            );
+            for (i, _) in s.match_indices("Revit - ") {
+                assert!(
+                    !s[i + "Revit - ".len()..].starts_with(|c: char| c.is_ascii_digit()),
+                    "{year}: a project-id folder survives --redact: {s}"
+                );
+            }
+        }
+    }
+    // The 2024 sample's report names the user folder and the Autodesk
+    // OneDrive path it was authored in (docs/demo/rvt-analyze-2024-redacted.json).
+    assert!(
+        to_scrub > 0,
+        "no report named a user folder, so --redact was not exercised"
+    );
+    eprintln!("rvt-analyze --redact: {to_scrub} strings with a user or internal path scrubbed");
+}
+
+#[test]
+fn doc_redact_scrubs_the_path_given_and_changes_nothing_else() {
+    let files = families();
+    if files.is_empty() {
+        eprintln!("skipping: family corpus missing");
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_rvt-doc");
+    // rvt-doc prints the path it was given, so each file is run from under
+    // the folders `--redact` is promised to scrub.
+    let dir = scratch("doc-redact");
+    let home = dir.join("Users").join("alice").join("OneDrive - Autodesk");
+    std::fs::create_dir_all(&home).expect("create the synthetic home folder");
+    for (year, path) in &files {
+        let copy = home.join(path.file_name().expect("file name"));
+        std::fs::copy(path, &copy).expect("copy the sample");
+        let doc = |redact: bool| -> Value {
+            let mut args = vec![copy.as_os_str(), "--json".as_ref()];
+            if redact {
+                args.push("--redact".as_ref());
+            }
+            serde_json::from_str(&ok(bin, &run(bin, &args))).expect("JSON")
+        };
+        let (plain, redacted) = (doc(false), doc(true));
+        let named = plain["path"].as_str().expect("path");
+        assert!(
+            named.contains("alice") && named.contains("OneDrive - Autodesk"),
+            "{year}: the output does not name the folders to scrub: {named}"
+        );
+        let mut seen = Vec::new();
+        strings(&redacted, &mut seen);
+        for s in &seen {
+            for leaked in ["alice", "OneDrive"] {
+                assert!(
+                    !s.contains(leaked),
+                    "{year}: {leaked} survives --redact: {s}"
+                );
+            }
+        }
+        // Scrubbing takes nothing else out of the output.
+        for key in ["version", "adocument_entry_offset", "fields", "notes"] {
+            assert_eq!(redacted[key], plain[key], "{year}: --redact changed {key}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
